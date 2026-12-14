@@ -1,0 +1,2 @@
+# Normalize line endings: text files are stored and checked out with LF, whatever the contributor's platform
+* text=auto eol=lf

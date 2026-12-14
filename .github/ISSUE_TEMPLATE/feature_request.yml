@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest an idea or an improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would it solve?
+      description: The use case or the limitation you run into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Convention (spans, attributes, events, metrics)
+        - openai-agents
+        - Pydantic AI
+        - OpenAI SDK alone
+        - Error types
+        - Configuration and start-up
+        - Documentation
+        - Other

@@ -1,0 +1,54 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. Please remove API keys, tokens, identifiers, conversation
+        content and internal hostnames from anything you paste. To report a security vulnerability, do **not** open
+        an issue: see SECURITY.md.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead (the telemetry expected and received).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest application code that shows the problem, and how you run it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or logs
+      description: The traceback, or the `telemetry.issue` log records.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: ohmnicall version or commit
+    validations:
+      required: true
+  - type: dropdown
+    id: sdk
+    attributes:
+      label: Which SDK does the application use?
+      options:
+        - openai-agents
+        - Pydantic AI
+        - OpenAI SDK alone
+        - Several
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, the SDK's version, the collector (and a LiteLLM proxy, if any).
+    validations:
+      required: true

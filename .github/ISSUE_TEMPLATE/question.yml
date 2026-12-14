@@ -1,0 +1,16 @@
+name: Question
+description: Ask how to install, configure, or use ohmnicall
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [documentation](https://github.com/rte-france/OhmniCall/tree/main/docs) first, in
+        particular `docs/guides/getting-started.md` and the guide of your SDK.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What you are trying to do, and what you have tried so far.
+    validations:
+      required: true
