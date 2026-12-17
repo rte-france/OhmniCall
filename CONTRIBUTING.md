@@ -48,7 +48,7 @@ uv run pyright
 ```
 
 An application installs the package with the extra of its SDK only, and the CI runs each SDK's tests on such an
-installation (`.github/workflows/`). To do the same locally, in a temporary environment:
+installation (`.github/workflows/ci.yml`). To do the same locally, in a temporary environment:
 
 ```bash
 # The core without any SDK installed
@@ -159,6 +159,20 @@ the right to submit it under the project's license, as stated in the
 [Developer Certificate of Origin](https://developercertificate.org/).
 
 `uv.lock` is not versioned.
+
+## Releasing
+
+Each pull request merged into `main` bumps the patch version, dates the `## [Unreleased]` section of the changelog
+and tags the commit `v<version>` (`.github/workflows/version-bump.yml`). A tag is published to PyPI only when a
+maintainer (admin or maintain role) publishes a GitHub release for it: create the release from the tag, titled with
+it (`v0.1.1`), with the changelog's section as its notes. `.github/workflows/publish.yml` then runs the whole CI on
+the tag, checks that the built version matches the tag, and uploads the package with PyPI Trusted Publishing, after
+the approval the `pypi` environment requires, if any.
+
+Set up once, on PyPI: a trusted publisher for the `ohmnicall` project, repository `rte-france/OhmniCall`, workflow
+`publish.yml`, environment `pypi` ([for a new project](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc),
+[for an existing one](https://docs.pypi.org/trusted-publishers/adding-a-publisher)); on GitHub: the `pypi`
+environment, with required reviewers if a second maintainer must approve each upload.
 
 ## License
 

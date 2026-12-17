@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'  # every branch, main included (tags excluded)
+  pull_request:
+    branches:
+      - main
+  workflow_call:  # reused by publish.yml to test the release tag before publishing
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run still in progress for it
+# (except on main and for release tags, where every run goes to the end).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  ruff:
+    name: runner / ruff
+    if: github.actor != 'github-actions'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Both Ruff steps use the version pinned in the dev dependencies (pyproject.toml).
+      - name: Check lint with Ruff
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
+        with:
+          args: check
+          src: "."
+      - name: Check format with Ruff
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
+        with:
+          args: format --check --diff
+          src: "."
+
+  pyright:
+    name: runner / pyright
+    if: github.actor != 'github-actions'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: auto  # cached, except when called from a release
+      # Every SDK installed: pyright checks every adapter. In .venv, where [tool.pyright] looks.
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev,openai-agents,openai,pydantic-ai]"
+      - name: Check types with pyright
+        run: .venv/bin/pyright
+
+  tests:
+    # One job per real installation: an application installs the core with the extra of its SDK only.
+    name: tests (${{ matrix.install }}, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - install: core
+            extras: dev
+            tests: tests/core
+            python-version: '3.12'
+          - install: openai-agents
+            extras: dev,openai-agents
+            tests: tests/core tests/openai_agents
+            python-version: '3.12'
+          - install: pydantic-ai
+            extras: dev,pydantic-ai
+            # The Pydantic AI tests use its OpenAI model, against an in-memory OpenAI server.
+            packages: '"pydantic-ai-slim[openai]"'
+            tests: tests/core tests/pydantic_ai
+            python-version: '3.12'
+          - install: openai
+            extras: dev,openai
+            tests: tests/core tests/openai
+            python-version: '3.12'
+          - install: all
+            extras: dev,openai-agents,openai,pydantic-ai
+            tests: tests
+            python-version: '3.12'
+          - install: all
+            extras: dev,openai-agents,openai,pydantic-ai
+            tests: tests
+            python-version: '3.13'
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: auto  # cached, except when called from a release
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: |
+          uv pip install --system -e ".[${{ matrix.extras }}]" ${{ matrix.packages }}
+      - name: Run pytests
+        env:
+          PYDANTIC_AI_NO_BANNER: '1'
+        run: |
+          coverage run -m pytest ${{ matrix.tests }}
+          coverage report
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: auto  # cached, except when called from a release
+      - name: Build sdist and wheel
+        run: |
+          uv build
