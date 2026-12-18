@@ -53,10 +53,12 @@ Change the application as little as possible. When a requirement would change wh
 In the application's directory, with the extra of its SDK:
 
 ```bash
-uv add "ohmnicall[openai-agents] @ git+https://github.com/rte-france/OhmniCall.git@v0.2.0"
+uv add "ohmnicall[openai-agents]"
+# or, with pip
+pip install "ohmnicall[openai-agents]"
 ```
 
-An application installed with `uv pip install -e .` adds the same string to the `dependencies` of its `pyproject.toml` instead, then runs `uv pip install -e .` again. The tag (`v0.2.0`) pins the version: upgrading it is the application's choice. Python 3.12 or later.
+An application installed with `uv pip install -e .` adds `"ohmnicall[openai-agents]"` to the `dependencies` of its `pyproject.toml` instead, then runs `uv pip install -e .` again. While the package is in 0.x versions, a minor release may ask the application for changes, which the changelog lists: a range such as `>=0.2,<0.3` keeps the application on one minor release until it chooses to move. Python 3.12 or later.
 
 ## Configure it
 
