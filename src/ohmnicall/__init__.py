@@ -14,18 +14,19 @@ not. The pieces specific to an SDK
 are in its adapter's module (ohmnicall.openai_agents), run() among them.
 """
 
-from .core import conventions
-from .core.api.messages import background_turn_context, user_turn_context
-from .core.api.plans import plan, step_cancelled, step_done
-from .core.api.runs import run_failed
-from .core.api.tools import tool_failed, traced_tool
-from .core.conventions import ErrorType
-from .core.setup import TelemetryConfig, instrument_fastapi, setup
+from ._core import conformity, conventions
+from ._core.api.messages import background_turn_context, user_turn_context
+from ._core.api.plans import plan, step_cancelled, step_done
+from ._core.api.runs import run_failed
+from ._core.api.tools import tool_failed, traced_tool
+from ._core.conventions import ErrorType
+from ._core.setup import TelemetryConfig, instrument_fastapi, setup
 
 __all__ = [
     "ErrorType",
     "TelemetryConfig",
     "background_turn_context",
+    "conformity",
     "conventions",
     "instrument_fastapi",
     "plan",

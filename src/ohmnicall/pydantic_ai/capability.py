@@ -5,7 +5,7 @@
 #  SPDX-License-Identifier: MPL-2.0
 
 """The package's Pydantic AI capability: each agent run, model request and tool call, reported to the
-recorder (core/recording/recorder.py).
+recorder (_core/recording/recorder.py).
 
 One capability per agent (`capabilities=[telemetry_capability()]`), with Pydantic AI's own
 instrumentation off. Its hooks see everything the convention needs:
@@ -15,19 +15,35 @@ instrumentation off. Its hooks see everything the convention needs:
   the caller's context for a LiteLLM proxy, in the headers of its model settings; then the model, the
   tokens and the content (the recorder writes it only when content is on);
 - wrap_tool_execute: each tool call (tool_call): the fingerprint of the arguments as the model sent
-  them, the error type of a failed call.
-Where the application's code runs (for telemetry.plan / step_done / @traced_tool) is a context
-variable set by these hooks: Pydantic AI hands it down to the run's model requests and tool calls.
+  them, the error type of a failed call. A call paused, deferred or answered by a hook has not failed
+  (TOOL_CONTROL_FLOW).
+Where the application's code runs (for telemetry.plan / step_done / @traced_tool) is the span these hooks start
+(_core/current_span.py): Pydantic AI hands the context down to the run's model requests and tool calls.
 Pydantic AI has no turns, handoffs or guardrails; MCP tools are reported as tools, without their
 server, which their tool definitions do not name.
 """
 
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
-from contextvars import ContextVar
-from typing import Any, override
+from typing import override
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import (
+    AgentRunResult,
+    ApprovalRequired,
+    CallDeferred,
+    ModelRequestContext,
+    ModelSettings,
+    RunContext,
+    SkipToolExecution,
+    ToolDefinition,
+)
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    ValidatedToolArgs,
+    WrapModelRequestHandler,
+    WrapRunHandler,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -38,56 +54,40 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.usage import RequestUsage
 
-from ..core.analysis import content, fingerprint, request_shape
-from ..core.api.current_span import current_span, stamp
-from ..core.conventions import TOOL_ARGS_HASH, ErrorType, Role, SpanName
-from ..core.correlation import proxy
-from ..core.errors.classification import classify
-from ..core.logger import logger
-from ..core.recording import CurrentSpan, Recorder, RunKey, SpanEnd, SpanKey, Usage, new_span_key
-from ..core.util.context_variables import reset_context_variable
-from ..core.util.guard import telemetry_guard
+from .._core.analysis import content, fingerprint, request_shape
+from .._core.conventions import ErrorType, Role, SpanName
+from .._core.correlation import proxy
+from .._core.current_span import current_span
+from .._core.errors.classification import classify
+from .._core.logger import logger
+from .._core.recording import Recorder, SpanEnd, Usage
+from .._core.util.guard import telemetry_guard
 
 RUN_TIMED_OUT = "The agent run timed out."  # Pydantic AI's RunTimedOut message
+
+# What a tool or a hook raises to ask for an approval, defer the call, or answer it without the tool: the control flow
+# Pydantic AI does not count as errors.
+TOOL_CONTROL_FLOW = (ApprovalRequired, CallDeferred, SkipToolExecution)
 
 # A retry's cause (RetryInfo.cause): the response had no output. Typed as Pydantic AI's causes, so
 # pyright fails if Pydantic AI renames it.
 NO_OUTPUT_CAUSE: RetryFeedbackCause = "no_output"
 
 
-@dataclasses.dataclass(frozen=True)
-class RunInProgress:
-    """A Pydantic AI run in progress: its agent span, and the tool call in progress in it."""
-
-    run_key: RunKey
-    span_key: SpanKey  # the agent span, or the tool call in progress
-    agent_name: str | None
-    tool_name: str | None = None
-    since: int = 0  # stamp() (py) when it became current
+def _text(prompt: str | Sequence[UserContent]) -> str:
+    """The text of a user's prompt, without its images and files."""
+    return prompt if isinstance(prompt, str) else "\n".join(item for item in prompt if isinstance(item, str))
 
 
-current: ContextVar[RunInProgress | None] = ContextVar("telemetry_pydantic_ai", default=None)
-
-
-def current_run_span() -> CurrentSpan | None:
-    where = current.get()
-    return None if where is None else CurrentSpan(where.run_key, where.span_key, where.tool_name, where.since)
-
-
-def _text(content_: Any) -> str:
-    if isinstance(content_, str):
-        return content_
-    if isinstance(content_, Iterable):
-        return "\n".join(item for item in content_ if isinstance(item, str))
-    return str(content_)
-
-
-def _chat_messages(messages: Iterable[ModelMessage]) -> list[dict[str, Any]]:
+def _chat_messages(messages: Iterable[ModelMessage]) -> list[dict[str, object]]:
     """The run's messages as Chat Completions messages, the neutral form of the request."""
-    chat: list[dict[str, Any]] = []
+    chat: list[dict[str, object]] = []
     for msg in messages:
         if isinstance(msg, ModelResponse):
             chat.append(_response_message(msg))
@@ -116,7 +116,7 @@ def _chat_messages(messages: Iterable[ModelMessage]) -> list[dict[str, Any]]:
     return chat
 
 
-def _response_message(response: ModelResponse) -> dict[str, Any]:
+def _response_message(response: ModelResponse) -> dict[str, object]:
     text = "".join(part.content for part in response.parts if isinstance(part, TextPart))
     calls = [
         {
@@ -138,7 +138,7 @@ def _instructions(messages: list[ModelMessage]) -> str | None:
     return None
 
 
-def _tools(parameters: Any) -> list[dict[str, Any]]:
+def _tools(parameters: ModelRequestParameters) -> list[dict[str, object]]:
     definitions = [*parameters.function_tools, *parameters.output_tools]
     return [
         {
@@ -154,9 +154,7 @@ def _tools(parameters: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _usage(usage: Any) -> Usage | None:
-    if usage is None:
-        return None
+def _usage(usage: RequestUsage) -> Usage:
     reasoning = usage.output_reasoning_tokens or usage.details.get("reasoning_tokens")
     return Usage(
         input_tokens=usage.input_tokens or 0,
@@ -167,24 +165,24 @@ def _usage(usage: Any) -> Usage | None:
     )
 
 
-def _proxied(request_context: Any, agent: str | None) -> Any:
-    """The request with the caller's context for a LiteLLM proxy (core/correlation/proxy.py), in the headers of
+def _proxied(request_context: ModelRequestContext, agent: str | None) -> ModelRequestContext:
+    """The request with the caller's context for a LiteLLM proxy (_core/correlation/proxy.py), in the headers of
     its model settings."""
-    settings: dict[str, Any] = dict(request_context.model_settings or {})
-    settings["extra_headers"] = {**(settings.get("extra_headers") or {}), **proxy.headers(agent)}
-    return dataclasses.replace(request_context, model_settings=settings)
+    settings = request_context.model_settings or ModelSettings()
+    headers = {**(settings.get("extra_headers") or {}), **proxy.headers(agent)}
+    return dataclasses.replace(request_context, model_settings={**settings, "extra_headers": headers})
 
 
 @dataclasses.dataclass
-class TelemetryCapability(AbstractCapability[Any]):
+class TelemetryCapability(AbstractCapability[object]):
     """Reports each run of the agent it is given to, its model requests and tool calls, to the recorder."""
 
     recorder: Recorder
 
     @override
-    async def wrap_run(self, ctx: Any, *, handler: Any) -> Any:
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         recorder = self.recorder
-        agent = getattr(getattr(ctx, "agent", None), "name", None)
+        agent = ctx.agent.name if ctx.agent is not None else None
         outer = current_span()
         if outer is None:  # the developer forgot run(): nothing of this run is recorded
             logger.issue(
@@ -192,16 +190,14 @@ class TelemetryCapability(AbstractCapability[Any]):
                 "runs it"
             )
             return await handler()
-        run_key, parent = outer.run_key, outer.span_key  # the application's run(), or the run of a calling agent
-        run_span, agent_span = new_span_key(), new_span_key()
-        recorder.start_span(run_key, run_span, parent, SpanName.AGENT_RUN)
-        recorder.start_span(run_key, agent_span, run_span, SpanName.AGENT, agent_name=agent)
-        token = current.set(RunInProgress(run_key, agent_span, agent, since=stamp()))
+        # In the application's run(), its agents called from a tool included.
+        run_span = recorder.start_span(outer, SpanName.AGENT_RUN, is_sdk_span=True)
+        agent_span = recorder.start_span(run_span or outer, SpanName.AGENT, agent_name=agent, is_sdk_span=True)
         end = SpanEnd()
         try:
             return await handler()
         except Exception as error:
-            end.error, end.error_type = str(error) or type(error).__name__, classify(error, ErrorType.OTHER)
+            end.exception_class, end.error_type = type(error), classify(error, ErrorType.OTHER)
             raise
         except BaseException:
             # Cancelled: by the run's own time limit (Pydantic AI then raises RunTimedOut outside this hook), or by
@@ -211,21 +207,21 @@ class TelemetryCapability(AbstractCapability[Any]):
                 remaining_time = ctx.remaining_time() or 0.0
             if remaining_time < 0:
                 end.error, end.error_type = RUN_TIMED_OUT, ErrorType.TIMEOUT
-            else:
-                recorder.mark_interrupted(run_key)
+            elif not outer.is_sdk_span:  # a sub-agent cut short is its caller's to handle: the message's run goes on
+                outer.run.interrupted = True
             raise
         finally:
-            reset_context_variable(current, token)
-            recorder.end_span(run_key, agent_span, end)
-            recorder.end_span(run_key, run_span, SpanEnd())
+            recorder.end_span(agent_span, end)
+            recorder.end_span(run_span, SpanEnd())
 
     @override
-    async def wrap_model_request(self, ctx: Any, *, request_context: Any, handler: Any) -> Any:
-        recorder, where = self.recorder, current.get()
-        if where is None:
+    async def wrap_model_request(
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        recorder, agent = self.recorder, current_span()
+        if agent is None:
             return await handler(request_context)
-        span_key = new_span_key()
-        chat: list[dict[str, Any]] = []
+        chat: list[dict[str, object]] = []
         instructions: str | None = None
         shape: request_shape.RequestShape | None = None
         with telemetry_guard("Pydantic AI request shape"):
@@ -233,63 +229,70 @@ class TelemetryCapability(AbstractCapability[Any]):
             instructions = _instructions(request_context.messages)
             tools = _tools(request_context.model_request_parameters)
             shape = request_shape.measure(instructions, tools, chat)
-        request_shape.hand_over(shape)
-        recorder.start_span(where.run_key, span_key, where.span_key, SpanName.LLM_CALL)
-        end = SpanEnd(request_model=getattr(request_context.model, "model_name", None))
-        inputs: dict[str, str] = {}
-        with telemetry_guard("Pydantic AI content"):
-            inputs = content.chat_input(_with_instructions(instructions, chat))
+        request_shape.hand_over(shape, getattr(request_context.model, "model_name", None))
+        model_call = recorder.start_span(agent, SpanName.LLM_CALL, is_sdk_span=True)
+        end = SpanEnd()
+        with telemetry_guard("Pydantic AI content"):  # set before the call: a failed one keeps its question
+            end.content = content.chat_input(_with_instructions(instructions, chat))
         proxied = request_context
         with telemetry_guard("Pydantic AI proxy context"):
-            proxied = _proxied(request_context, where.agent_name)
+            proxied = _proxied(request_context, agent.agent_name)
         try:
             response = await handler(proxied)
         except Exception as error:
-            end.error, end.error_type = str(error) or type(error).__name__, classify(error, ErrorType.MODEL)
+            end.exception_class, end.error_type = type(error), classify(error, ErrorType.MODEL)
             raise
         else:
             with telemetry_guard("Pydantic AI usage"):
                 end.usage = _usage(response.usage)
-            end.content = inputs
             with telemetry_guard("Pydantic AI content"):
-                end.content = {**inputs, **content.chat_output([_response_message(response)])}
+                end.content |= content.chat_output([_response_message(response)])
             return response
         finally:
-            recorder.end_span(where.run_key, span_key, end)
+            recorder.end_span(model_call, end)
 
     @override
-    async def on_model_request_error(self, ctx: Any, *, request_context: Any, error: Exception) -> Any:
+    async def on_model_request_error(
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
         """Raises the error unchanged. Defined so that Pydantic AI opens a streamed request in wrap_model_request,
         before handing the stream over: a failure to open it is then raised there, and its llm_call gets its type;
         otherwise the stream opens in the consumer's task, which cancels wrap_model_request without the error."""
         raise error
 
     @override
-    async def wrap_tool_execute(self, ctx: Any, *, call: Any, tool_def: Any, args: Any, handler: Any) -> Any:
-        recorder, where = self.recorder, current.get()
-        if where is None:
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        recorder, agent = self.recorder, current_span()
+        if agent is None:
             return await handler(args)
-        span_key = new_span_key()
-        recorder.start_span(where.run_key, span_key, where.span_key, SpanName.TOOL_CALL, tool_name=call.tool_name)
-        arguments: dict[str, Any] = {}
+        tool_call = recorder.start_span(agent, SpanName.TOOL_CALL, tool_name=call.tool_name, is_sdk_span=True)
+        arguments: dict[str, object] = {}
         with telemetry_guard("Pydantic AI tool arguments"):
             arguments = call.args_as_dict()
-        recorder.annotate(span_key, {TOOL_ARGS_HASH: fingerprint.args_hash(call.tool_name, arguments)})
-        token = current.set(dataclasses.replace(where, span_key=span_key, tool_name=call.tool_name, since=stamp()))
+        recorder.record_args_hash(tool_call, fingerprint.args_hash(call.tool_name, arguments))
         end, result = SpanEnd(), None
         try:
             result = await handler(args)
             return result
+        except TOOL_CONTROL_FLOW:
+            raise
         except Exception as error:
-            end.error = str(error) or type(error).__name__
+            end.exception_class = type(error)
             end.error_type = classify(error, ErrorType.TOOL)
             raise
         finally:
-            reset_context_variable(current, token)
             with telemetry_guard("Pydantic AI content"):
                 end.content = content.tool_call(content.json_text(arguments), result)
-            recorder.end_span(where.run_key, span_key, end)
+            recorder.end_span(tool_call, end)
 
 
-def _with_instructions(instructions: str | None, chat: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+def _with_instructions(instructions: str | None, chat: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
     return [{"role": Role.SYSTEM, "content": instructions}, *chat] if instructions else list(chat)

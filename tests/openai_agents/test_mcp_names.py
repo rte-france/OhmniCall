@@ -4,13 +4,39 @@
 #  file, You can obtain one at http://mozilla.org/MPL/2.0/.
 #  SPDX-License-Identifier: MPL-2.0
 
-"""An MCP server's and a tool's names, normalized in the spans and the tool call event of openai-agents' MCP spans."""
+"""openai-agents' MCP spans: the tools a server lists, its name and its tools', normalized in the spans and the tool
+call event."""
 
 from agents.tracing import function_span, mcp_tools_span, trace
 
 import ohmnicall as telemetry
 from ohmnicall import openai_agents
-from ohmnicall.core.conventions import GEN_AI_TOOL_NAME, TOOL_MCP_SERVER, TOOL_QUALIFIED_NAME, EventName, SpanName
+from ohmnicall._core.conventions import (
+    GEN_AI_TOOL_NAME,
+    MCP_METHOD_NAME,
+    MCP_TOOLS_COUNT,
+    RUN_MCP_LIST_TOOLS,
+    TOOL_MCP_SERVER,
+    TOOL_QUALIFIED_NAME,
+    EventName,
+    McpMethod,
+    SpanName,
+)
+
+
+def test_the_tools_an_mcp_server_lists_are_counted(ohmnicall_telemetry):
+    telemetry.user_turn_context("alice", "session-1", 1)
+    with openai_agents.run(), trace("study"):
+        with mcp_tools_span(server="grid", result=["define", "slow"]):
+            pass
+        with mcp_tools_span(server="grid"):  # the listing gave nothing
+            pass
+    listed, without_result = [span.attributes or {} for span in ohmnicall_telemetry.span_list()][:2]
+    assert (listed[TOOL_MCP_SERVER], listed[MCP_METHOD_NAME]) == ("grid", McpMethod.TOOLS_LIST)
+    assert listed[MCP_TOOLS_COUNT] == 2
+    assert MCP_TOOLS_COUNT not in without_result
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert summary.attributes[RUN_MCP_LIST_TOOLS] == 2
 
 
 def test_an_mcp_server_name_is_normalized_in_every_signal(ohmnicall_telemetry):

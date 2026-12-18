@@ -4,9 +4,7 @@
 #  file, You can obtain one at http://mozilla.org/MPL/2.0/.
 #  SPDX-License-Identifier: MPL-2.0
 
-"""What setup() calls to turn the adapter on: where a Pydantic AI run is in progress, and its exception classes."""
-
-from collections.abc import Callable
+"""What setup() calls to turn the adapter on: Pydantic AI's run context and its exception classes."""
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import (
@@ -21,15 +19,15 @@ from pydantic_ai.exceptions import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    RunCancelled,
     RunTimedOut,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
 )
 
-from ..core.api.current_span import register_adapter
-from ..core.conventions import ErrorType
-from ..core.errors.classes import register
-from .capability import current_run_span
+from .._core.api.tools import register_run_context_types
+from .._core.conventions import ErrorType
+from .._core.errors.classes import register, register_interruption_classes
 
 # Pydantic AI's exceptions (it turns the model client's errors into its own).
 ERROR_CLASSES = {
@@ -49,10 +47,13 @@ ERROR_CLASSES = {
     UnexpectedModelBehavior: ErrorType.MODEL_BEHAVIOR,
 }
 
+# What it raises for a run the application cancels (cancel()); RunTimedOut, its subclass, is an error above.
+INTERRUPTION_CLASSES = (RunCancelled,)
 
-def activate() -> Callable[[], list[str]]:
-    """Tell the package where a Pydantic AI run is in progress; nothing to check for destinations:
-    the capability writes through the package's own providers."""
-    register_adapter(current_run_span, (RunContext,))
+
+def activate() -> None:
+    """Tell the package which tool arguments are Pydantic AI's run context, and its exception classes. The
+    capability writes through the package's own providers: it has no exporter of its own."""
+    register_run_context_types((RunContext,))
     register(ERROR_CLASSES)
-    return lambda: []
+    register_interruption_classes(INTERRUPTION_CLASSES)

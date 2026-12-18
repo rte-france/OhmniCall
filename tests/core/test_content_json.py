@@ -9,12 +9,13 @@
 import dataclasses
 import datetime
 import json
+from io import StringIO
 from typing import override
 
 from pydantic import BaseModel
 
-from ohmnicall.core.analysis import content
-from ohmnicall.core.conventions import GEN_AI_TOOL_CALL_ARGUMENTS, GEN_AI_TOOL_CALL_RESULT
+from ohmnicall._core.analysis import content
+from ohmnicall._core.conventions import GEN_AI_TOOL_CALL_ARGUMENTS, GEN_AI_TOOL_CALL_RESULT
 
 
 class Forecast(BaseModel):
@@ -46,3 +47,10 @@ def test_models_and_dataclasses_are_structured_json():
 
 def test_an_object_json_does_not_know_is_its_str():
     assert json.loads(content.json_text({"value": Opaque()})) == {"value": "opaque"}
+
+
+def test_an_iterator_is_its_class_name_unread():
+    rows, lines, words = iter([1, 2]), StringIO("L1"), map(str, [3])
+    written = content.json_text({"rows": rows, "pages": [{"lines": lines}, (words,)]})
+    assert json.loads(written) == {"rows": "list_iterator", "pages": [{"lines": "StringIO"}, ["map"]]}
+    assert (list(rows), list(lines), list(words)) == ([1, 2], ["L1"], ["3"])

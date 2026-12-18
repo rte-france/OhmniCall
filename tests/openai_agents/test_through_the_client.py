@@ -19,21 +19,26 @@ import pytest
 from agents import Agent, Runner, function_tool
 from httpx2 import Request, Response
 from opentelemetry.sdk.trace import ReadableSpan
-from opentelemetry.trace import INVALID_SPAN, get_current_span
+from opentelemetry.trace import INVALID_SPAN, StatusCode, get_current_span
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
     GEN_AI_AGENT_NAME,
     GEN_AI_INPUT_MESSAGES,
     GEN_AI_OUTPUT_MESSAGES,
+    GEN_AI_REQUEST_MODEL,
     GEN_AI_SYSTEM_INSTRUCTIONS,
     GEN_AI_TOOL_CALL_ARGUMENTS,
     GEN_AI_TOOL_CALL_RESULT,
+    GEN_AI_USAGE_INPUT_TOKENS,
+    GEN_AI_USAGE_OUTPUT_TOKENS,
     LLM_REQUEST_INSTRUCTIONS_HASH,
     LLM_REQUEST_INSTRUCTIONS_SIZE,
     LLM_REQUEST_MESSAGES_GROWTH,
+    LLM_REQUEST_MESSAGES_SIZE,
     LLM_REQUEST_PREFIX_CHANGED,
+    LLM_REQUEST_TOOLS_SIZE,
     PROXY_AGENT_HEADER,
     PROXY_TAGS_HEADER,
     REQUEST_INTENT,
@@ -53,7 +58,7 @@ from ohmnicall.core.conventions import (
 from ohmnicall.openai_agents import mark_interrupted, run
 from tests.conftest import package_recorder, run_root
 from tests.fake_openai import FakeOpenAI, tool_call_message
-from tests.openai_agents.served import run_config
+from tests.openai_agents.served import MODEL, run_config
 
 USER, SESSION = "alice", "session-1"
 CITY = "Lyon"
@@ -144,6 +149,7 @@ async def test_a_stream_the_user_stops_is_interrupted(ohmnicall_telemetry):
     assert ohmnicall_telemetry.check_all_closed()  # every span ended, the run's state freed
     root = run_root(ohmnicall_telemetry.span_list())
     assert root.attributes[RUN_STATUS] == RunStatus.INTERRUPTED
+    assert root.status.status_code is StatusCode.UNSET
     (summary,) = ohmnicall_telemetry.summaries()  # the exact counts still include the interrupted run
     assert summary.attributes[RUN_STATUS] == RunStatus.INTERRUPTED
 
@@ -172,6 +178,62 @@ async def test_without_reading_the_rest_the_sdk_ends_the_spans_itself(ohmnicall_
             mark_interrupted(result)
             break
     await until_all_closed(ohmnicall_telemetry)
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert summary.attributes[RUN_STATUS] == RunStatus.INTERRUPTED
+
+
+async def test_a_model_call_the_user_stops_keeps_its_request(ohmnicall_telemetry):
+    """The SDK ends the call after the run: its model and its sizes were known from its start, its tokens never are."""
+    fake = server()
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with run():
+        result = Runner.run_streamed(triage(), QUESTION, run_config=run_config(fake, True))
+        async for event in result.stream_events():
+            if event.type == "raw_response_event":  # the model is answering
+                result.cancel()
+                mark_interrupted(result)
+                break
+    await until_all_closed(ohmnicall_telemetry)
+    spans = ohmnicall_telemetry.span_list()
+    (llm_call,) = by_name(spans, SpanName.LLM_CALL)
+    assert llm_call.end_time >= run_root(spans).end_time
+    assert llm_call.attributes[GEN_AI_REQUEST_MODEL] == MODEL
+    (system,) = [message["content"] for message in fake.body()["messages"] if message["role"] == "system"]
+    assert llm_call.attributes[LLM_REQUEST_INSTRUCTIONS_SIZE] == len(system)
+    assert llm_call.attributes[LLM_REQUEST_TOOLS_SIZE] > 0
+    assert llm_call.attributes[LLM_REQUEST_MESSAGES_SIZE] > 0
+    assert GEN_AI_USAGE_INPUT_TOKENS not in llm_call.attributes
+    assert GEN_AI_USAGE_OUTPUT_TOKENS not in llm_call.attributes
+
+
+@pytest.mark.parametrize("reads_the_rest", [False, True])
+async def test_a_tool_call_the_user_stops_is_cut_short_not_failed(ohmnicall_telemetry, reads_the_rest):
+    """The SDK cancels the tool without waiting for it: its trace ends before the tool call's span."""
+    at_work = asyncio.Event()
+
+    @function_tool
+    async def compute(city: str) -> str:
+        """A long computation."""
+        at_work.set()
+        await asyncio.Event().wait()
+        return "done"
+
+    agent = Agent(name="expert", tools=[compute])
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with run():
+        fake = FakeOpenAI(tool_call_message("compute", city=CITY))
+        result = Runner.run_streamed(agent, QUESTION, run_config=run_config(fake))
+        await at_work.wait()
+        result.cancel()
+        mark_interrupted(result)
+        if reads_the_rest:
+            async for _ in result.stream_events():
+                pass
+    await until_all_closed(ohmnicall_telemetry)
+    (tool_call,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    assert tool_call.status.status_code is StatusCode.UNSET
+    assert tool_call.attributes[TOOL_QUALIFIED_NAME] == "tool.compute"
+    assert ohmnicall_telemetry.deviations() == []
     (summary,) = ohmnicall_telemetry.summaries()
     assert summary.attributes[RUN_STATUS] == RunStatus.INTERRUPTED
 
@@ -248,11 +310,12 @@ async def test_each_model_call_measures_the_request_it_sends(ohmnicall_telemetry
     assert [e.get(LLM_REQUEST_PREFIX_CHANGED) for e in events] == [None, None, PrefixChange.UNCHANGED]
 
 
-async def test_the_content_when_on(ohmnicall_telemetry):
+@MODES
+async def test_the_content_when_on(ohmnicall_telemetry, streamed):
     recorder = package_recorder()
     recorder.sinks.capture_message_content = True
     try:
-        await ask(server())
+        await ask(server(), streamed)
     finally:
         recorder.sinks.capture_message_content = False
     spans = ohmnicall_telemetry.span_list()
@@ -261,7 +324,9 @@ async def test_the_content_when_on(ohmnicall_telemetry):
     assert first[-1] == {"role": "user", "parts": [{"type": "text", "content": QUESTION}]}
     assert json.loads(llm_calls[0].attributes[GEN_AI_SYSTEM_INSTRUCTIONS])[0]["type"] == "text"
     outputs = [json.loads(s.attributes[GEN_AI_OUTPUT_MESSAGES]) for s in llm_calls]
-    assert any(part["type"] == "tool_call" for output in outputs for message in output for part in message["parts"])
+    assert {message["role"] for output in outputs for message in output} == {"assistant"}
+    parts = [[part["type"] for message in output for part in message["parts"]] for output in outputs]
+    assert parts == [["tool_call"], ["tool_call"], ["text"]]  # the handover, the tool, the answer
     (tool,) = by_name(spans, SpanName.TOOL_CALL)
     assert json.loads(tool.attributes[GEN_AI_TOOL_CALL_ARGUMENTS]) == {"city": CITY}
     assert GEN_AI_TOOL_CALL_RESULT in tool.attributes

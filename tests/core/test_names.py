@@ -9,7 +9,7 @@ the application's names checked against it."""
 
 import pytest
 
-from ohmnicall.core.names import UNNAMED, application_name_problems, normalize_name
+from ohmnicall._core.names import UNNAMED, application_name_problems, normalize_name
 
 
 @pytest.mark.parametrize(

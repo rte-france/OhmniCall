@@ -13,10 +13,10 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import ValidationError
 
-from ohmnicall.core.analysis.classification import classify_intent, complexity, detect_language
-from ohmnicall.core.analysis.fingerprint import args_hash, plan_hash
-from ohmnicall.core.analysis.request_shape import measure
-from ohmnicall.core.conventions import (
+from ohmnicall._core.analysis.classification import classify_intent, complexity, detect_language
+from ohmnicall._core.analysis.fingerprint import args_hash, plan_hash
+from ohmnicall._core.analysis.request_shape import measure
+from ohmnicall._core.conventions import (
     Complexity,
     Intent,
     Language,
@@ -25,9 +25,9 @@ from ohmnicall.core.conventions import (
     RunStatus,
     SpanName,
 )
-from ohmnicall.core.correlation.pseudonymize import Pseudonymizer
-from ohmnicall.core.recording.recorder import HANDLERS
-from ohmnicall.core.setup import TelemetryConfig
+from ohmnicall._core.correlation.pseudonymize import Pseudonymizer
+from ohmnicall._core.recording.recorder import HANDLERS
+from ohmnicall._core.setup import TelemetryConfig
 
 
 def test_pseudonyms_are_stable_and_prefixed():

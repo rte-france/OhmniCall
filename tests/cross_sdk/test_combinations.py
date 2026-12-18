@@ -13,7 +13,7 @@ from httpx2 import Client, MockTransport
 from openai import OpenAI
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     GEN_AI_AGENT_NAME,
     GEN_AI_TOOL_NAME,
     PLAN_NUMBER,
@@ -33,9 +33,11 @@ from tests.cross_sdk.scenarios import (
     openai_agents_agent,
     pydantic_ai_agent,
     run_openai_agents,
+    run_openai_agents_alone,
     run_pydantic_ai,
 )
 from tests.fake_openai import FakeOpenAI, async_client, tool_call_message
+from tests.openai_agents.served import run_config
 
 
 def by_name(spans, name):
@@ -128,9 +130,27 @@ async def test_pydantic_ai_with_an_instrumented_client_counts_each_call_once(ohm
     assert len(by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)) == 2
 
 
-def test_a_call_inside_an_openai_agents_trace_is_left_to_its_adapter(ohmnicall_telemetry):
+def call_the_model() -> None:
+    """A model call of the application's own, with the OpenAI SDK."""
     http = Client(transport=MockTransport(FakeOpenAI()))
     client = instrument_client(OpenAI(api_key="fake", base_url="http://fake/v1", http_client=http))
-    with openai_agents_run(), trace("workflow"):  # an openai-agents run in progress: its adapter reports the call
-        client.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "Weather?"}])
-    assert by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL) == []
+    client.chat.completions.create(model="gpt-test", messages=[{"role": "user", "content": "Weather?"}])
+
+
+async def test_a_call_in_an_openai_agents_trace_outside_its_runs_is_recorded(ohmnicall_telemetry):
+    with openai_agents_run(), trace("workflow"):
+        await run_openai_agents_alone(FakeOpenAI())
+        call_the_model()  # no span of the SDK in progress: no adapter would report it
+    assert len(by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)) == 2
+
+
+async def test_a_call_after_a_streamed_openai_agents_run_is_recorded(ohmnicall_telemetry):
+    """The SDK's spans start and end in its own task: none stays the current one in the application's."""
+    with openai_agents_run():
+        result = Runner.run_streamed(openai_agents_agent(), "Weather?", run_config=run_config(FakeOpenAI()))
+        async for _ in result.stream_events():
+            pass
+        call_the_model()
+    calls = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    root = run_root(ohmnicall_telemetry.span_list())
+    assert [call.parent.span_id == root.context.span_id for call in calls] == [False, True]

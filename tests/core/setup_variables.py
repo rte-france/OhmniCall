@@ -5,7 +5,7 @@
 #  SPDX-License-Identifier: MPL-2.0
 
 """Run in a new process by test_state.py: prints, as JSON, each variable of the package's modules that setup() changes,
-`[module, name]`. The package's state (core/state.py) changes in place: setup() changes no variable."""
+`[module, name]`. The package's state (_core/state.py) changes in place: setup() changes no variable."""
 
 import copy
 import inspect
@@ -16,7 +16,7 @@ import sys
 from pydantic import SecretStr
 
 import ohmnicall as telemetry
-from ohmnicall.core.setup import TelemetryConfig
+from ohmnicall._core.setup import TelemetryConfig
 from ohmnicall.pytest_fixtures import NO_EXPORTER, PSEUDONYMIZATION_KEY, UNUSED_ENDPOINT
 
 # What a module holds that is not a variable: its code.

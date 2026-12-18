@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- **`exception.type`: the Python class of the exception behind a failure**, on the failed span and in the summary
+  events, beside `error.type`. It names the classes to list in `setup(error_classes=...)`.
+- **A check of the spans against the convention**: `ohmnicall_telemetry.deviations()` in the application's tests,
+  `ohmnicall.conformity` in a program that reads traces.
+
+### Changed
+
+- **A run's outcome follows one rule.** A failed run takes the type of the exception that leaves `run()`, never
+  that of an error handled inside it; with openai-agents, a span fails only when the SDK fails it; an interrupted
+  run no longer has an OpenTelemetry error status. More runs are `_OTHER`: list the application's exception
+  classes in `setup(error_classes=...)`.
+- **More errors have a precise type**: a provider's context-length and content-filter codes, HTTP 402, 409 and
+  413, an answer the OpenAI client cannot read, Python's `ConnectionError`, a group of exceptions of one type.
+- **What an application may have to change**: `ohmnicall.core` is now `ohmnicall._core`, as it never was a public
+  interface (the convention's names still come from `from ohmnicall import conventions`); `plan()` takes the list
+  of the steps' texts only; `@traced_tool` refuses a generator function; with openai-agents,
+  `gen_ai.request.model` is the name sent to the API (`gpt-4.1` for `openai/gpt-4.1`); an agent's name is recorded
+  in ASCII, accents removed; the fingerprint of a method's calls leaves `self` out; the package requires wrapt 2.4
+  and packaging 24 or later.
+
+### Fixed
+
+- **Runs and spans that were lost are recorded**: an openai-agents run resumed after an approval or started inside
+  the SDK's `trace()`, background work started from a run, a `run()` after one that another task closed, and the
+  spans still open when the application stops.
+- **What waits or is cut short is no longer an error**: a tool call the user stops, a Pydantic AI tool call that
+  waits for an approval or is deferred, a Pydantic AI run the application cancels, an error a tool handles.
+- **A failure is no longer a success**: a model call made with the OpenAI SDK alone that the client hands back
+  without raising (a `failed` or `incomplete` answer, an `error` event, the token limit reached before any output).
+- **Missing content and names are recorded**: the tool calls and the answers of a streamed Chat Completions call,
+  the question of a failed Pydantic AI model call, the model name of each openai-agents call, the server of a
+  failed MCP call, the model and the request sizes of a model call cut short.
+- **No exception text reaches the backend**: a failed span's status description is the exception's class name, and
+  a start refused for a forbidden destination no longer sends logs to it.
+- **The package no longer disturbs the application**: it no longer empties an iterator or a generator it is given,
+  no longer raises on a value it cannot record (a rank, a step index, arguments it cannot serialize), no longer
+  blocks on a stream released unread, and starts beside an application's own `agents` package.
+- **A message a test reports no longer follows the tests after it**, with the package's pytest fixtures.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

@@ -13,7 +13,7 @@ import pytest
 from agents import function_tool
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import ERROR_TYPE, ErrorType, SpanName
+from ohmnicall._core.conventions import ERROR_TYPE, ErrorType, SpanName
 from tests.fake_openai import answer_message, tool_call_message
 from tests.openai_agents.test_run import by_name, run
 
@@ -68,7 +68,7 @@ async def test_a_tool_that_succeeds_on_a_retry_is_one_call_ok(ohmnicall_telemetr
 @pytest.mark.parametrize("retry_above_traced_tool", [True, False])
 async def test_a_tool_whose_every_attempt_fails_is_one_failed_call(ohmnicall_telemetry, retry_above_traced_tool):
     call = await tool_span(ohmnicall_telemetry, decorated(failing(ATTEMPTS), retry_above_traced_tool))
-    assert call.attributes[ERROR_TYPE] == ErrorType.TOOL
+    assert call.attributes[ERROR_TYPE] == ErrorType.UNAVAILABLE  # a ConnectionError
 
 
 async def test_the_last_attempt_may_report_its_failure_as_text(ohmnicall_telemetry):

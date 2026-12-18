@@ -19,8 +19,8 @@ from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 
 import ohmnicall as telemetry
-from ohmnicall.core.api.runs import Run
-from ohmnicall.core.conventions import TRACE_ORIGIN, TRACE_PROVENANCE, Origin, Provenance, SpanName
+from ohmnicall._core.api.runs import Run
+from ohmnicall._core.conventions import TRACE_ORIGIN, TRACE_PROVENANCE, Origin, Provenance, SpanName
 
 USER, SESSION = "alice", "session-1"
 APPLICATION_VARIABLE: contextvars.ContextVar[str | None] = contextvars.ContextVar("application", default=None)
@@ -120,6 +120,29 @@ def test_the_trace_comes_back_when_the_work_fails():
         with pytest.raises(RuntimeError), telemetry.background_turn_context(USER):
             raise RuntimeError
         assert trace.get_current_span() is request
+
+
+async def test_background_work_started_from_a_run_in_progress_is_a_run_of_its_own(ohmnicall_telemetry):
+    """A task created in the user's run, which outlives it: its run is not the user's."""
+    tracer = ohmnicall_telemetry.tracer_provider.get_tracer("test")
+
+    async def suggest() -> None:
+        await asyncio.sleep(0)
+        with telemetry.background_turn_context(USER, SESSION), Run("suggestion"):
+            get_weather("Paris")
+
+    with tracer.start_as_current_span("request"), telemetry.user_turn_context(USER, SESSION, 1), Run("answer"):
+        task = asyncio.create_task(suggest())
+        get_weather("Lyon")
+    await task
+    spans = ohmnicall_telemetry.span_list()
+    found = roots(spans)
+    assert found.keys() == {"answer", "suggestion"}
+    assert found["suggestion"].parent is None
+    assert linked_to(found["suggestion"]) == [identity(found["answer"])]  # the span open when the task was created
+    tools = [span for span in spans if span.name == SpanName.TOOL_CALL]
+    assert {identity(tool).trace_id for tool in tools} == {identity(root).trace_id for root in found.values()}
+    assert len(ohmnicall_telemetry.summaries()) == 2
 
 
 async def test_concurrent_turns_each_link_their_background_work_to_themselves(ohmnicall_telemetry):

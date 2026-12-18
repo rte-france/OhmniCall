@@ -9,7 +9,8 @@ application's pytest configuration turns them on (`ohmnicall_setup = true`).
 
 The package is set up once, before the first test, as the application starts, with in-memory exporters in place of
 OTLP; OpenTelemetry's providers are set once per process, as in production, so a library's tracer taken at import
-(the MCP SDK's) records into them. After each test, the package's state is put back as setup() left it. The
+(the MCP SDK's) records into them. After each test, the package's state is put back as setup() left it; each test
+starts outside any message. The
 `ohmnicall_telemetry` fixture gives what a test recorded; `ohmnicall_config` and `ohmnicall_error_classes` give what
 setup() starts with: the application's conftest.py redefines them.
 
@@ -17,13 +18,13 @@ A test of the package not set up asks for `ohmnicall_without_setup`: as OpenTele
 providers are unset around the test, and the package's state is the one before the session's setup(); afterwards,
 the session's providers and state are put back.
 
-This file is the only one that sets the package's state (core/state.py) outside setup(). It needs pytest and
+This file is the only one that sets the package's state (_core/state.py) outside setup(). It needs pytest and
 opentelemetry-test-utils (the `testing` extra), development dependencies: it cannot be imported in production."""
 
 # pyright: reportPrivateUsage=false
 
-import importlib.util
 import logging
+from collections import defaultdict
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import NamedTuple
@@ -39,13 +40,17 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.test.globals_test import reset_logging_globals, reset_metrics_globals, reset_trace_globals
+from opentelemetry.trace import SpanContext, StatusCode, format_span_id
 from pydantic import HttpUrl, SecretStr
 
-from .core.conventions import ERROR_TYPE, ErrorType, EventName
-from .core.correlation.pseudonymize import Pseudonym, Pseudonymizer
-from .core.setup import TelemetryConfig, setup, startup
-from .core.setup.config import DISABLE_HINT, sdk_disabled
-from .core.state import PackageState, get_global_state, get_recorder, set_global_state
+from ._core.api import messages
+from ._core.conformity import RecordedSpan, Trace, deviations
+from ._core.conventions import ERROR_TYPE, INSTRUMENTATION_NAME, ErrorType, EventName
+from ._core.correlation.pseudonymize import Pseudonym, Pseudonymizer
+from ._core.dependencies import OPENAI_AGENTS, dependency_status
+from ._core.setup import TelemetryConfig, setup, startup
+from ._core.setup.config import DISABLE_HINT, sdk_disabled
+from ._core.state import PackageState, get_global_state, get_recorder, set_global_state
 
 # The key of the tests' configuration (ohmnicall_config).
 PSEUDONYMIZATION_KEY = "test-key"
@@ -55,6 +60,18 @@ USAGE = pytest.ExitCode.USAGE_ERROR
 NO_EXPORTER = {"OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none"}
 # Never contacted: OpenTelemetry builds no OTLP exporter.
 UNUSED_ENDPOINT = HttpUrl("http://localhost:4318")
+
+
+def _recorded_span(span: ReadableSpan, context: SpanContext) -> RecordedSpan:
+    """A finished span, as the check of the convention takes it."""
+    return RecordedSpan(
+        name=span.name,
+        span_id=format_span_id(context.span_id),
+        parent_id=format_span_id(span.parent.span_id) if span.parent else None,
+        end_ns=span.end_time or 0,
+        is_failed=span.status.status_code is StatusCode.ERROR,
+        attributes=span.attributes or {},
+    )
 
 
 class TelemetryCapture:
@@ -96,6 +113,21 @@ class TelemetryCapture:
         """The log records of one event: the run summaries unless another is named."""
         return [item.log_record for item in self.logs.get_finished_logs() if item.log_record.event_name == event_name]
 
+    def deviations(self) -> list[str]:
+        """What departs from the convention in the package's finished spans, each after its span's name: an
+        attribute missing, a value not allowed."""
+        spans_by_trace: defaultdict[int, list[RecordedSpan]] = defaultdict(list)
+        for span in self.span_list():
+            scope, context = span.instrumentation_scope, span.context
+            if scope and context and scope.name == INSTRUMENTATION_NAME:
+                spans_by_trace[context.trace_id].append(_recorded_span(span, context))
+        return [
+            f"{span.name}: {deviation}"
+            for trace in map(Trace, spans_by_trace.values())
+            for span in trace.spans
+            for deviation in deviations(span, trace)
+        ]
+
     def exports_to_memory_only(self) -> bool:
         """Every exporter of the providers is in memory: a test run never reaches the collector. OpenTelemetry lists
         them in private attributes only; its metric readers, those of the process."""
@@ -121,14 +153,14 @@ class TelemetryCapture:
         """No span or run the package still holds, and none it had to end (abandoned): each one ended by its code and
         its state freed, a cancelled stream's too."""
         recorder = get_recorder()
-        if recorder is not None and (recorder._open_spans or recorder._runs):
+        if recorder is not None and recorder._open_spans:
             return False
         if any(span.attributes.get(ERROR_TYPE) == ErrorType.ABANDONED for span in self.span_list() if span.attributes):
             return False
-        if importlib.util.find_spec("agents") is not None:
+        if dependency_status(OPENAI_AGENTS).is_usable:
             from .openai_agents import processor
 
-            return not processor._stamps and not processor._span_stamps and not processor._joined
+            return not processor._spans_in_progress
         return True
 
     def clear(self) -> None:
@@ -138,7 +170,7 @@ class TelemetryCapture:
 
 
 class PackageSnapshot(NamedTuple):
-    """The package's state (core/state.py) and the handlers of its own loggers, which setup() changes."""
+    """The package's state (_core/state.py) and the handlers of its own loggers, which setup() changes."""
 
     state: PackageState
     handlers: dict[str, list[logging.Handler]]
@@ -173,14 +205,6 @@ def _reset_opentelemetry_globals() -> None:
     reset_trace_globals()
     reset_metrics_globals()
     reset_logging_globals()
-
-
-def _remove_sdk_trace_processors() -> None:
-    """openai-agents without trace processors, when it is installed: never its default export to OpenAI's platform."""
-    if importlib.util.find_spec("agents") is not None:
-        from agents.tracing import set_trace_processors
-
-        set_trace_processors([])
 
 
 @pytest.fixture(scope="session")
@@ -241,7 +265,9 @@ def _ohmnicall_session(
 
 @pytest.fixture(autouse=True)
 def _ohmnicall_set_up_state(_ohmnicall_session: TelemetryCapture) -> Iterator[None]:
-    """Each test on a copy of the package's state as setup() left it, put back after the test."""
+    """Each test on a copy of the package's state as setup() left it, put back after the test, and outside any
+    message: one a test before it left reported is forgotten."""
+    messages.forget_message()
     with _package_state_as(_snapshot()):
         yield
 
@@ -265,7 +291,7 @@ def ohmnicall_without_setup(
     recorder = get_recorder()
     with _package_state_as(_ohmnicall_state_before_setup):
         _reset_opentelemetry_globals()
-        _remove_sdk_trace_processors()
+        startup.remove_sdk_exports()
         yield
         _reset_opentelemetry_globals()
     trace.set_tracer_provider(_ohmnicall_session.tracer_provider)

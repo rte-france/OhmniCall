@@ -64,7 +64,9 @@ def openai_agents_agent(name: str = AGENT, tools=None) -> AgentsAgent:
     )
 
 
-async def run_openai_agents_alone(server: FakeOpenAI, question: str = QUESTION, agent: AgentsAgent | None = None):
+async def run_openai_agents_alone(
+    server: FakeOpenAI, question: str = QUESTION, agent: AgentsAgent | None = None, agent_name: str = AGENT
+):
     """openai-agents with its Chat Completions model, through the package's model provider, without the application's
     run() around it: a misuse the package reports."""
     client = async_client(server)
@@ -74,13 +76,15 @@ async def run_openai_agents_alone(server: FakeOpenAI, question: str = QUESTION, 
         model_provider=instrument_model_provider(AgentsOpenAIProvider(openai_client=client, use_responses=False)),
         model_settings=with_usage(),
     )
-    return await Runner.run(agent or openai_agents_agent(), question, run_config=config)
+    return await Runner.run(agent or openai_agents_agent(agent_name), question, run_config=config)
 
 
-async def run_openai_agents(server: FakeOpenAI, question: str = QUESTION, agent: AgentsAgent | None = None):
+async def run_openai_agents(
+    server: FakeOpenAI, question: str = QUESTION, agent: AgentsAgent | None = None, agent_name: str = AGENT
+):
     """The same, in the application's run(), as the guides require."""
     with openai_agents_run():
-        return await run_openai_agents_alone(server, question, agent)
+        return await run_openai_agents_alone(server, question, agent, agent_name)
 
 
 def pydantic_ai_agent(server: FakeOpenAI, name: str = AGENT, client: AsyncOpenAI | None = None) -> PydanticAgent:
@@ -91,15 +95,15 @@ def pydantic_ai_agent(server: FakeOpenAI, name: str = AGENT, client: AsyncOpenAI
     return agent
 
 
-async def run_pydantic_ai_alone(server: FakeOpenAI, question: str = QUESTION):
+async def run_pydantic_ai_alone(server: FakeOpenAI, question: str = QUESTION, agent_name: str = AGENT):
     """Pydantic AI without the application's run() around it: a misuse the package reports."""
-    return await pydantic_ai_agent(server).run(question)
+    return await pydantic_ai_agent(server, agent_name).run(question)
 
 
-async def run_pydantic_ai(server: FakeOpenAI, question: str = QUESTION):
+async def run_pydantic_ai(server: FakeOpenAI, question: str = QUESTION, agent_name: str = AGENT):
     """Pydantic AI in the application's run(), as the guides require."""
     with pydantic_ai_run():
-        return await run_pydantic_ai_alone(server, question)
+        return await run_pydantic_ai_alone(server, question, agent_name)
 
 
 @telemetry.traced_tool
@@ -108,14 +112,14 @@ def weather(city: str) -> str:
     return weather_now(city)
 
 
-async def run_openai(server: FakeOpenAI, question: str = QUESTION):
+async def run_openai(server: FakeOpenAI, question: str = QUESTION, agent_name: str = AGENT):
     """The OpenAI SDK alone: the application's own tool loop, in a run it marks."""
     client = instrument_client(async_client(server))
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": INSTRUCTIONS},
         {"role": "user", "content": question},
     ]
-    with run(AGENT):
+    with run(agent_name):
         first = await client.chat.completions.create(model="gpt-test", messages=messages, tools=TOOLS)
         answer = first.choices[0].message
         messages.append(cast(ChatCompletionAssistantMessageParam, answer.model_dump(exclude_none=True)))

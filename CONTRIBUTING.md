@@ -76,7 +76,8 @@ A `uv sync` of the application puts back the version its `pyproject.toml` asks f
 
 ## Design rules
 
-- `core/` depends on no SDK; an adapter only translates its SDK's events into the recorder's.
+- `_core/` is internal, as its underscore says: what an application may use is exported by `ohmnicall` and by
+  its adapters' modules. It depends on no SDK; an adapter only translates its SDK's events into the recorder's.
 - The code, `docs/convention.md` (what the package emits) and `docs/guides/` (how an application uses it) change
   together.
 - A new adapter adds its runner to `tests/cross_sdk/scenarios.py`: the contract test checks the convention on every
@@ -93,10 +94,10 @@ A `uv sync` of the application puts back the version its `pyproject.toml` asks f
   Except: functions named after their module (`request_shape.take()`, `messages.current()`,
   `json.dumps`).
 - Code that runs while the application handles a message never tests whether the package is set up. Each notion
-  (message, run, plan, tool call) has an interface, an abstract class named `Abstract…` in `core/interfaces.py`
+  (message, run, plan, tool call) has an interface, an abstract class named `Abstract…` in `_core/interfaces.py`
   (`AbstractMessageTelemetry`, `AbstractRunTelemetry`, `AbstractPlanTelemetry`, `AbstractToolTelemetry`), and two
-  implementations: one whose methods do nothing, silently, named `NoOp…` and gathered in `core/no_op.py`, and one under
-  the plain name, in its notion's module in `core/api/`, with the code that records, given what it needs at
+  implementations: one whose methods do nothing, silently, named `NoOp…` and gathered in `_core/no_op.py`, and one under
+  the plain name, in its notion's module in `_core/api/`, with the code that records, given what it needs at
   construction (the recorder, the pseudonymizer). The package's state, typed with the interfaces, starts with the
   `NoOp…` objects and `setup()` puts the recording ones in their place; the module's functions and decorators hand
   each call to the object in the state, so an object built before `setup()` records once it ran. The `instrument_*`
@@ -104,28 +105,36 @@ A `uv sync` of the application puts back the version its `pyproject.toml` asks f
   there: the capability off is Pydantic AI's own base capability, which changes nothing.
 - A value from a known set (an attribute's values, an API's types): a `StrEnum` member, never a string written in the
   code.
-- What `setup()` sets lives in one object, the package's state (`core/state.py`, `PackageState`), which the modules
+- What `setup()` sets lives in one object, the package's state (`_core/state.py`, `PackageState`), which the modules
   read at each call (`get_global_state()`): never in a module's own variable (a test runs `setup()` in a new process
   and fails on any variable it changes). A new setting is a field of `PackageState`, copied by its `copy()` if
   mutable.
+- A value fixed for the whole process, read from what is installed (`dependency_status()`, `library_error_classes()`):
+  a module-level function decorated with `@functools.cache`, called where the value is needed, neither a field of the
+  state nor a value passed from function to function. It returns an immutable value (a tuple, a `MappingProxyType`),
+  which every caller shares; never on a method, whose cache would keep each instance alive. A test that changes what
+  it reads calls its `cache_clear()` before and after.
 - Names follow PEP 8 (Ruff's `N`): CapWords for a class, lowercase for a function, a variable or an instance
   (`_global_state = PackageState()`), uppercase for a constant.
 - An `__init__.py` holds its package's docstring and re-exports only (Ruff's RUF067): the code goes in named modules.
 - A private name (`_name`) stays in its module, tests included (Ruff's SLF001, pyright's `reportPrivateUsage`): another module calls a public function (`is_telemetry_started()`, `get_recorder()`). A test neither reads nor patches one: the package's fixtures (`pytest_fixtures.py`) give each test a copy of the package's state and put it back after it, and a test of the package not set up asks for `ohmnicall_without_setup`; a test checks that no `monkeypatch.setattr(module, "_name", ...)` comes back. In the package's code, an SDK's private member, read for want of a public API, carries `# noqa: SLF001` with the reason; a test never reads one, even with `noqa`: it goes through the SDK's public API or a public function of the package (`ohmnicall_telemetry.exports_to_memory_only()`).
 - An object the application hands over (a model, a provider, a client, an MCP server) stays the same object, as
   OpenTelemetry's instrumentations leave it (httpx's `instrument_client`): its methods to measure are wrapped in place,
-  on the instance, with `wrap_instance_method` (`core/util/wrapping.py`, on wrapt), the wrapper passing the call on
+  on the instance, with `wrap_instance_method` (`_core/util/wrapping.py`, on wrapt), the wrapper passing the call on
   unchanged; it never wraps a method twice. Never a new object around it: it would lose the object's type, its
   attributes and the methods the package does not forward. A proxy (`wrapt.ObjectProxy`) only for an object the
   package returns itself (a response stream).
 - Branching on an object's type (an SDK's span data, message parts...): `match` with class patterns, not an `if` /
   `elif` chain.
+- Never `Any` (Ruff's TID251), nor, in `src`, a parameter without its type or a generic without its own (pyright): the
+  SDK's own type when it has one, OpenTelemetry's `AttributeValue` for an attribute, `object` for a value only passed on
+  or tested with `isinstance`.
 - Ruff and pyright enforce the rest; read pyright's warnings (useless code) and fix those that matter.
-- The package logs through `core/logger.py` only (`logger.issue()`, `logger.info()`…), never a `logging` logger
+- The package logs through `_core/logger.py` only (`logger.issue()`, `logger.info()`…), never a `logging` logger
   of its own: each log goes to the collector through OpenTelemetry's Logs API, which the application's logging
   configuration cannot stop, and to the `ohmnicall` logger for the console.
 - A telemetry failure never breaks the application: the package's own work runs in `with telemetry_guard("…"):`
-  (`core/util/guard.py`), which logs the failure as a `telemetry.issue`. A value the work gives is set to its fallback
+  (`_core/util/guard.py`), which logs the failure as a `telemetry.issue`. A value the work gives is set to its fallback
   before the block; the application's exception is raised again outside it.
 - Manage dependencies with uv. A new minor release of an SDK is checked before its extra allows it.
 - A web framework's instrumentation is an extra named after the framework, never a base dependency, as `fastapi` is:

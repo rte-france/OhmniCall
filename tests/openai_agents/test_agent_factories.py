@@ -13,7 +13,7 @@ from agents import Agent, Model, OpenAIChatCompletionsModel, RunConfig, Runner
 
 import ohmnicall as telemetry
 from ohmnicall import openai_agents
-from ohmnicall.core.conventions import LLM_REQUEST_INSTRUCTIONS_SIZE, EventName
+from ohmnicall._core.conventions import LLM_REQUEST_INSTRUCTIONS_SIZE, EventName
 from ohmnicall.openai_agents import instrument_agents, instrument_model, with_usage
 from tests.fake_openai import FakeOpenAI, async_client
 from tests.openai_agents.served import MODEL

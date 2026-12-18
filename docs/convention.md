@@ -1,100 +1,311 @@
 # Instrumentation convention
 
-What the package emits, for the dashboards and the tools that read its data; how an application calls it is in the [guides](guides/getting-started.md). The names are in [`conventions.py`](../src/ohmnicall/core/conventions.py): the code and this document change together. OpenTelemetry semantic convention keys checked against `opentelemetry-semantic-conventions` 0.66b1. Since 0.67b, the GenAI and MCP keys live in the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai), whose v0.1.0 renames some of those the package emits (the token usage metric, the cache write tokens).
+What the package emits, for every application: the dashboards depend on it alone. To call the package, see the [guides](guides/getting-started.md). The names and values are in [`conventions.py`](../src/ohmnicall/_core/conventions.py), the spans' tables in [`span_attributes.py`](../src/ohmnicall/_core/span_attributes.py): they change together with this document. To check spans against them: `ohmnicall_telemetry.deviations()` in an application's [tests](guides/getting-started.md#test-the-integration), `ohmnicall.conformity` in a program that reads traces.
 
-## Principles
+1. **OpenTelemetry names first** (semantic conventions 0.66b1, `gen_ai.*` included), a name of our own only where none exists.
+2. **No content** (prompts, answers, tool arguments and results) unless `TELEMETRY_CAPTURE_MESSAGE_CONTENT=true`.
+3. **Users and sessions pseudonymized** in the application (HMAC, with the deployment's key), before anything is sent.
 
-1. **A single convention** for every application: the dashboards depend on it alone.
-2. **OpenTelemetry semantic conventions first**, GenAI included (`gen_ai.*`); a key of our own only where the standard does not cover the need.
-3. **No content by default**: prompts, answers, tool arguments and results are written only when `TELEMETRY_CAPTURE_MESSAGE_CONTENT=true`; otherwise, only fingerprints, counters and labels.
-4. **Identifiers pseudonymized at the source** (HMAC, key provided at deployment).
-5. **Metric labels taken from a closed list.**
+In the tables, **Required** says `yes`, or when the attribute is there.
 
-## Resource (all signals)
+## The spans of a run
 
-| Attribute | Source | Example |
+One diagram per SDK. An arrow goes from a span to the spans under it; `root`, `main` and `subagent` are the values of `trace.provenance`.
+
+### openai-agents
+
+```mermaid
+flowchart TD
+    root["<b>agent_run</b> (root)<br/>run(), one per message"] --> main["<b>agent_run</b> (main)<br/>one Runner.run"]
+    main --> agent["<b>agent</b>"]
+    agent --> turn["<b>agent_turn</b><br/>one turn of the agent's loop"]
+    agent --> guardrail["<b>guardrail</b>"]
+    turn --> llm["<b>llm_call</b>"]
+    turn --> tool["<b>tool_call</b>"]
+    turn --> handoff["<b>handoff</b>"]
+    turn --> mcp["<b>mcp_list_tools</b>"]
+    tool --> subagent["<b>agent_run</b> (subagent)<br/>an agent used as a tool"]
+```
+
+An input guardrail may be under `agent_turn`.
+
+### Pydantic AI
+
+```mermaid
+flowchart TD
+    root["<b>agent_run</b> (root)<br/>run(), one per message"] --> main["<b>agent_run</b> (main)<br/>one agent.run"]
+    main --> agent["<b>agent</b>"]
+    agent --> llm["<b>llm_call</b>"]
+    agent --> tool["<b>tool_call</b>"]
+    tool --> subagent["<b>agent_run</b> (subagent)<br/>an agent run in a tool"]
+```
+
+### OpenAI SDK alone
+
+```mermaid
+flowchart TD
+    root["<b>agent_run</b> (root)<br/>run(name), one per message"] --> llm["<b>llm_call</b>"]
+    root --> tool["<b>tool_call</b><br/>a @traced_tool function"]
+```
+
+### Other spans
+
+| Span | What it is |
+|---|---|
+| `custom.<name>` | an SDK's own operation (a sandbox's command): its status only |
+| `tools/call <tool>`, scope `mcp-python-sdk` | the MCP client's request, under its `tool_call`: count the calls on `tool_call` |
+
+The package's spans have the scope `ohmnicall`. Background work has a trace of its own, whose root links to the span that started it.
+
+## Attributes
+
+### The application (resource)
+
+| Attribute | Required | Value | Example |
+|---|---|---|---|
+| `service.namespace` | yes | the application, also the alias of its LiteLLM key | `chat2grid` |
+| `service.name` | yes | the component | `chat2grid.app` |
+| `service.version` | if set | | `1.7.9` |
+| `deployment.environment.name` | if set | | `experimentation` |
+
+### Every span
+
+| Attribute | Required | Value |
 |---|---|---|
-| `service.namespace` | `OTEL_RESOURCE_ATTRIBUTES`, required | `chat2grid`: the application |
-| `service.name` | `OTEL_SERVICE_NAME`, required | `chat2grid.app`: the component, prefixed with the application |
-| `service.version` | `OTEL_RESOURCE_ATTRIBUTES`, optional | `1.7.9` |
-| `deployment.environment.name` | `OTEL_RESOURCE_ATTRIBUTES`, optional | `experimentation` |
+| `user.id` | yes; background work: if given | `u_` and 16 hexadecimal characters |
+| `session.id` | yes; background work: if given | `s_` and 16 hexadecimal characters |
+| `trace.origin` | yes | `user`: a message of a conversation; `background`: work no user waits for |
+| `message_content.captured` | yes, other libraries' spans too | `true` if the application captures the content |
+| `error.type` | on a failed span | the category of the error: [its values](#errortype) |
+| `exception.type` | on a span an exception failed | the Python class of the exception: [the difference](#errortype-and-exceptiontype) |
 
-## Correlation (every span of a run, logs, summary events)
+### `agent_run`
+
+| Attribute | Required | Value |
+|---|---|---|
+| `trace.provenance` | yes | `root`, `main` or `subagent`; to count the runs: `root` |
+| `gen_ai.operation.name` | yes | `invoke_workflow` |
+| `gen_ai.conversation.id` | with `session.id` | the same value |
+| `session.turn_index` | if `trace.origin=user` | the message's rank in the session, from 1 |
+
+On the root only:
+
+| Attribute | Required | Value |
+|---|---|---|
+| `run.status` | yes | [its values](#runstatus) |
+| `gen_ai.agent.name` | yes | the first agent |
+| `gen_ai.usage.input_tokens`, `output_tokens`, `cache_read.input_tokens`, `cache_creation.input_tokens` | yes | the run's totals, sub-agents included |
+| `session.tool_sequence` | if a tool was called | the tools, in order (`string[]`) |
+| `request.complexity` | yes | `multi_step`: several tool calls, or a tool call and a handoff; else `single_step` |
+| `request.language` | if the SDK gives the question | `fr`, `en`, `und` (unknown) |
+| `request.intent` | if the SDK gives the question | `energie`, `meteo`, `documentation`, `calcul`, `autre` |
+| `plan.*` | if a plan or a step was reported | [Plans](#plans) |
+
+### `llm_call`
+
+| Attribute | Required | Value |
+|---|---|---|
+| `gen_ai.operation.name` | yes | `chat` |
+| `gen_ai.request.model` | if known | the model requested, by the name sent to the API |
+| `gen_ai.usage.input_tokens`, `output_tokens`, `cache_read.input_tokens` | yes, except on a call cut short | 0 if the provider does not say |
+| `gen_ai.usage.cache_creation.input_tokens`, `reasoning.output_tokens` | if the provider says | |
+| `llm.request.instructions.size`, `tools.size`, `messages.size` | yes | characters sent, for each part of the request |
+| `llm.request.instructions.hash`, `tools.hash` | if the part is not empty | its fingerprint |
+| `llm.request.messages.growth` | from the run's second call | characters added since the previous call |
+| `llm.request.prefix.changed` | from the agent's second call | since its previous call: `none`, `instructions`, `tools`, `both` |
+
+A call cut short ends after its run: openai-agents when the user stops the answer, or a call `abandoned`. It has its model and its sizes, written at its start, no tokens (they are unknown) and no event.
+
+### `tool_call`
+
+| Attribute | Required | Value | Example |
+|---|---|---|---|
+| `gen_ai.operation.name` | yes | `execute_tool` | |
+| `gen_ai.tool.type` | yes | `function` | |
+| `gen_ai.tool.name` | yes | the raw name | `Network.getInfo` |
+| `tool.qualified_name` | yes | the [normalized name](#names) | `tool.pypowsybl.Network_getInfo` |
+| `gen_ai.agent.name` | yes | the calling agent | `executor` |
+| `tool.args_hash` | yes, except an agent used as a tool | fingerprint of the tool and its arguments: the same for a repeated call | |
+| `tool.mcp_server` | MCP tool of openai-agents | the normalized name of its server | `pypowsybl` |
+| `mcp.method.name` | MCP tool of openai-agents | `tools/call` | |
+| `plan.number` | yes | the plan in progress, 0 if none | `1` |
+| `plan.step_index`, `plan.step_mark_status` | if the call marks a step | the step; `done` or `cancelled` | `2`, `done` |
+| `plan.steps`, `plan.hash` | if the call reports a plan | its number of steps, its fingerprint | `5` |
+
+A tool call cut short when the user stops the answer may end after its run too. It has its attributes and no error; it is then not counted in the run, and has no event.
+
+### The other spans
+
+| Span | Attribute | Required | Value |
+|---|---|---|---|
+| `agent` | `gen_ai.operation.name` | yes | `invoke_agent` |
+| | `gen_ai.agent.name` | yes | |
+| | `trace.provenance` | yes | `main` or `subagent` |
+| `agent_turn` | `gen_ai.agent.name` | yes | |
+| | `agent.turn_index` | yes | the turn's rank |
+| `handoff` | `agent.handoff.from`, `agent.handoff.to` | yes | the agents |
+| | `agent.handoff_index` | yes | its rank in the run |
+| | `plan.number`, `plan.steps`, `plan.hash` | if it reports a plan | as on `tool_call` |
+| `mcp_list_tools` | `tool.mcp_server` | yes | as on `tool_call` |
+| | `mcp.method.name` | yes | `tools/list` |
+| | `mcp.tools.count` | if the server answered | |
+| `guardrail` | `guardrail.name`, `guardrail.triggered` | yes | |
+
+### Content
+
+Only when captured, as JSON in the GenAI format. Never in an event.
+
+| Span | Attributes |
+|---|---|
+| `agent_run` (root) | `gen_ai.input.messages` (the question), `gen_ai.output.messages` (the last answer) |
+| `llm_call` | `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages` |
+| `tool_call` | `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` |
+
+## Statuses and errors
+
+### `run.status`
+
+```mermaid
+flowchart LR
+    ended([The run ends]) --> failed{"An error left run(),<br/>or run_failed() was called?"}
+    failed -- yes --> error[error]
+    failed -- no --> cut{"It was cancelled, or its last<br/>SDK run was cut short?"}
+    cut -- yes --> interrupted[interrupted]
+    cut -- no --> ok[ok]
+```
+
+A time limit is an error. A failure the application handles inside `run()` is not.
+
+### What fails a span
+
+| Span | It fails when |
+|---|---|
+| `agent_run` (root) | `run.status` is `error` |
+| `llm_call` | the call raises, or its answer cannot be used |
+| `tool_call` | its SDK fails it, or the tool calls `tool_failed()` |
+| the others | their SDK fails them |
+| any | its code never ended it: `abandoned` |
+
+A failed `llm_call` or `tool_call` does not fail the run by itself. The status description is the short name of the exception's class, else the error type or a fixed message of the package, never the error's text.
+
+### `error.type` and `exception.type`
+
+| | `error.type` | `exception.type` |
+|---|---|---|
+| Says | the category the package gives the error | the Python class raised |
+| Values | a fixed list, [below](#errortype) | any class, with its module (Python's own without) |
+| Example | `rate_limited` | `openai.RateLimitError` |
+| Required | on every failed span | only if an exception failed the span |
+| Metric label | yes | never: too many values |
+
+Both names are OpenTelemetry's. **`_OTHER`, `tool_error` and `model_error` mean: not classified.** `exception.type` then names the class to add to [`setup(error_classes=...)`](guides/getting-started.md#type-errors).
+
+| Case | `exception.type` |
+|---|---|
+| an exception raised from another | the one raised; `error.type` may come from its cause |
+| a tool's exception that openai-agents raises again | the tool's on the `tool_call`, `agents.exceptions.UserError` on the agent and the run |
+| a tool's exception that openai-agents answers to the model | the tool's, with `@traced_tool` or on an instrumented MCP server; else absent |
+| `tool_failed()` or `run_failed()` without an exception, a span `abandoned` | absent |
+
+### `error.type`
+
+| Value | When |
+|---|---|
+| `timeout` | a time limit: the application's, a model call's, a tool's |
+| `rate_limited` | a rate limit, a quota or a budget |
+| `unavailable` | a service that does not answer (5xx, connection) |
+| `context_length_exceeded` | more than the model's context window |
+| `request_rejected` | another refused request (authentication, unknown model) |
+| `content_filtered` | a content filter, or the model's refusal |
+| `model_behavior` | an answer that cannot be used (malformed, cut short) |
+| `invalid_parameters` | a tool given wrong arguments by the model |
+| `max_turns_exceeded` | the run's turn or usage limit |
+| `guardrail_triggered` | a guardrail's tripwire |
+| `abandoned` | a span its code never ended |
+| `model_error` | nothing classifies the error of a model call; on a run, an error inside the answer's stream |
+| `tool_error`, `_OTHER` | nothing classifies the error, on a tool call, on another span |
+
+A run's type is the one given to `run_failed()`, else that of the exception that left `run()`, never that of an error inside it. Which exception gives which type: [Type errors](guides/getting-started.md#type-errors).
+
+## Plans
+
+On the root `agent_run` and in its event, about the plans the application reports. The verdict is on the last plan: a new plan replaces the previous one.
 
 | Attribute | Value |
 |---|---|
-| `user.id` | `u_` + HMAC-SHA256 truncated to 16 hexadecimal characters |
-| `session.id` | `s_` + same; repeated in `gen_ai.conversation.id` |
-| `trace.origin` | `user` (a turn of a user's conversation, ranked by `session.turn_index` from 1) \| `background` (work no user is waiting for, without `session.turn_index`: a trace of its own, its run's root linked to the span it was started from) |
-| `trace.provenance` | `root` \| `main` \| `subagent`: `root` for the run's root `agent_run` (the application's `run()`), one per run, what counts runs from spans; `main` for the work under it, the library's runs in `run()` included; `subagent` for an agent called as a tool |
+| `plan.count` | the number of plans |
+| `plan.planner` | the agent that created the last one |
+| `plan.status` | `respected`: each step done, once; else `anomalous` |
+| `plan.anomalies` | what is wrong, below (`string[]`) |
+| `plan.trailing_tools` | the number of tool calls after the last step |
+| `plan.plans` | one object per plan: `steps`, `declared_by`, `hash`, `after_s` (since the run's start) |
+| `plan.marks` | one object per marked step: `plan`, `step`, `status`, `tools` (the agent's calls since the previous step), `errors` (those that failed), `duration_s` |
 
-## Spans
-
-| Name | openai-agents span | Attributes (besides correlation) |
-|---|---|---|
-| `agent_run` (root, `trace.provenance=root`) | the application's `run()`: with the OpenAI SDK alone, `ohmnicall.openai.run(name)`, whose `name` is `gen_ai.agent.name`; around openai-agents or Pydantic AI runs, their `run()`, whose agents name it. Each library run in it (`task`, one `Runner.run`) is an `agent_run` under it, `trace.provenance=main`, without status or totals | `gen_ai.operation.name=invoke_workflow`, `gen_ai.agent.name`, token totals, `session.tool_sequence`, `run.status`, `request.complexity`. An agent called as a tool has its own `agent_run` (`trace.provenance=subagent`) under the `tool_call`: without status or totals, counted on the main run |
-| `agent` | `agent` | `invoke_agent`, `gen_ai.agent.name` |
-| `agent_turn` | `turn` | `gen_ai.agent.name`, `agent.turn_index` |
-| `llm_call` | `generation`, `response`; with the OpenAI SDK alone, each call of an instrumented client | `chat`, `gen_ai.request.model` (the model requested, read before the call as OpenTelemetry's instrumentations read it, even when the call fails; omitted when unknown: an openai-agents provider of the application's own left to its default), `gen_ai.usage.input_tokens` / `output_tokens` / `cache_read.input_tokens` / `cache_creation.input_tokens` / `reasoning.output_tokens`, the request's shape `llm.request.*` (below) |
-| `tool_call` | `function` | `execute_tool`, `gen_ai.tool.name`, `tool.qualified_name`, `tool.args_hash` (function and MCP tools; not agents called as tools), `tool.mcp_server` and `mcp.method.name=tools/call` (MCP), `error.type` on failure |
-| `handoff` | `handoff` | `agent.handoff.from`, `agent.handoff.to`, `agent.handoff_index`; `plan.number`, `plan.steps`, `plan.hash` if a plan is handed over |
-| `mcp_list_tools` | `mcp_tools` | `tool.mcp_server`, `mcp.method.name=tools/list`, `mcp.tools.count` |
-| `guardrail` | `guardrail` | `guardrail.name`, `guardrail.triggered` |
-
-- **The SDK's other spans** (its sandbox's file reads and commands…) are kept as `custom.<name>`, with their status only. One may fail while the run goes on (a command's exit code goes back to the model): it does not fail the run.
-- **Nesting**: each span is the current OpenTelemetry span while it is open. What runs inside a step (a library instrumented with OpenTelemetry, the HTTP client of a tool or of a model call, the MCP SDK's client spans) hangs under that step, in the run's trace, whether a web request is around the run or not (a scheduled job). A run without one starts its own trace at `agent_run`. Work handed to a thread that does not copy the context (a `ThreadPoolExecutor`) starts a trace of its own, as everywhere in OpenTelemetry.
-- **Tools**: `tool.qualified_name` is `tool.<name>` for a local tool and `tool.<mcp-server>.<tool>` for an MCP tool. `<mcp-server>`, also in `tool.mcp_server`, is the server's name normalized: lowercase, without Latin accents, each run of other characters than letters, digits, `_` and `-` as one `_` (`PyPowsybl MCP Server` -> `pypowsybl_mcp_server`); `<tool>` the same, its case kept (`Network.getInfo` -> `Network_getInfo`). Neither holds a dot. `service.name` and `service.namespace` are checked against the same rule at start-up (a `telemetry.issue` warning), not rewritten; `service.name` may join its parts with dots (`chat2grid.app`): `service.namespace` is the alias of the application's LiteLLM virtual key. It is the "tool" dimension of the metrics; `gen_ai.tool.name` keeps the raw name.
-- **Provider**: `gen_ai.provider.name`, which the GenAI conventions ask for, is not set. The package does not know the real provider of each call: openai-agents always speaks the OpenAI format, and behind a LiteLLM proxy the provider depends on the model. LiteLLM records it for each call, with the cost.
-- **`error.type`**: a value of `ErrorType` only, a fixed list: `timeout`, `rate_limited`, `unavailable`, `context_length_exceeded`, `request_rejected`, `content_filtered`, `model_behavior`, `invalid_parameters`, `max_turns_exceeded`, `guardrail_triggered`; when nothing classifies the error, `tool_error` for a tool, `model_error` for a model call, `_OTHER` (OpenTelemetry's value) for a run; `abandoned` for a span its code never ended, which the package ends in error once what opened it is done: an openai-agents span when its SDK trace ends (`trace ended before span completion`), as OpenTelemetry's openai-agents instrumentation does, the package's own spans (`run()`, the OpenAI SDK alone) when their run ends (`run ended before span completion`), and any span when the application stops (`application shutdown`): the span reaches the backend, and the run, already summed up, keeps its status. The application's table (`setup(error_classes=...)`) comes first, then the classes the package knows (Python's, the OpenAI client's, each SDK's). A run's is its first classified error, else that of the exception that left it. One failure has one type: a failed model call, the agent that made it and its run carry the same one, read from the exception. A tool that answers its failure as text marks its call failed with `tool_failed(error_type)`. Only an exception leaving a run fails it, or the application's report (`run_failed(error_type)`, an answer it cannot use, handled without raising): inside the `run` the application puts around its code, an error it catches and handles leaves the run `ok`.
-- **MCP**: follows the OpenTelemetry MCP convention where it applies, except for the span name, kept stable (`tool_call`). An MCP tool that answers `isError=true` gives `error.type=tool_error`. The MCP SDK's client span (scope `mcp-python-sdk`) stays in the trace, under `tool_call`, since it is the parent the server receives; it is named `tools/call <tool>`, with `gen_ai.tool.name`, and without `gen_ai.operation.name`: the tool call is the `tool_call` span, so `execute_tool` counts each call once. These two points make up for gaps in mcp and openai-agents ([`mcp_compat.py`](../src/ohmnicall/core/recording/mcp_compat.py)).
-- **Cost**: the package computes no cost. A LiteLLM proxy computes the cost of each call and stores it in its database; with each model call, the package sends it the call's context in HTTP headers LiteLLM reads with no configuration: `x-litellm-end-user-id` and `x-litellm-session-id` (pseudonyms, columns `end_user` and `session_id`), `x-litellm-agent-id` (the agent's name, column `agent_id`), and `x-litellm-tags` with `origin:user` or `origin:background` (column `request_tags`). Always sent, never in the request's body: LiteLLM does not send these headers on to the model's provider, and a provider called directly ignores them.
-- **Run status**: `run.status` is `ok`, `error` or `interrupted`. A streamed run cut short by the application (a user who stops the answer) ends like a normal run for the SDK: the application tells it: in `run()`, a cancellation leaving it (`CancelledError`, `GeneratorExit`) marks the run `interrupted`; elsewhere, `mark_interrupted(result)` right after `result.cancel()`.
-- **Plan**: when an agent hands a plan over to another (for instance planner → executor), the application calls `telemetry.plan(steps, agent_name)` where the plan is born (the handoff, `on_handoff`, the tool that redoes it, or its code that receives a planner's output), with the list of steps (or their number) and the name of the agent that created it (`plan.planner`): the package keeps only their number and a fingerprint (hash of the steps' text), never the text. It calls `telemetry.step_done(i)` where a step is marked done, `telemetry.step_cancelled(i)` where a step is given up (the agent says it cannot be done). The plans of a run are numbered 1, 2…; a new plan replaces the previous one. A tool call counts for the latest plan declared when it starts (0 = none); so does a step, unless the application passes its own (`step_done(i, plan=k)`, never asked of the model). The work of a step: the tool calls of the agent that marks it, ended since the previous step of the same plan (or the plan), except the calls that declare a plan or mark a step. Nothing is checked or corrected: a step marked twice, outside the plan, without work, an empty or redone plan all stay visible.
-  - Span that declares the plan (handoff or tool): `plan.number`, `plan.steps`, `plan.hash`.
-  - Each tool call (`tool_call` span and `tool_call.summary` event): `plan.number`; the one that marks a step: `plan.step_index` and `plan.step_mark_status` (`done` or `cancelled`).
-  - `agent_run` and summary, if the run declared a plan or a step: `plan.plans` (one object per plan: `steps`, `declared_by` (the agent named in `telemetry.plan`), `hash` if given, `after_s` since the start of the message), `plan.marks` (one object per marked step: `plan`, `step`, `status` (`done` or `cancelled`), `tools` (names of the step's tools), `errors` (those that failed), `duration_s`), `plan.trailing_tools` (tools after the last step of the last plan); and the verdict on the last plan, computed once from these lists (the earlier plans were replaced: a replan is no anomaly): `plan.count` (plans reported), `plan.planner` (the agent that created the last plan), `plan.status` (`respected`: every step of the last plan done, once each; else `anomalous`) and `plan.anomalies` if anomalous, in this order: `steps_without_plan` (a step marked for no reported plan), `empty_plan`, `not_finished` (a step never marked), `cancelled_steps` (a step only given up), `extra_marks` (a step marked more than once, or outside the plan). A step given up then done counts as done.
-- **Mode**: telemetry is the same with `Runner.run` and `Runner.run_streamed`.
-- **Pydantic AI**: a run is an `agent_run` with one `agent` span (the agent's name), its model calls (`llm_call`) and tool calls (`tool_call`, with `tool.args_hash`); an agent run from a tool of another run is a sub-run (`trace.provenance=subagent`). Pydantic AI has no turns, handoffs or guardrails. Its MCP tools are reported as tools without their server (`tool.<name>`), since its tool definitions do not name it. A tool that raises `ModelRetry` is a failed tool call (`tool_error`) the model may recover from; any other exception ends the run. `@traced_tool` is not needed on its tools.
-- **OpenAI SDK alone**: a model call outside any `run(name)` is not recorded (a `telemetry.issue` warning). A streamed Chat Completions call reports its tokens only when the application asks for them (`stream_options={"include_usage": True}`): the package does not add it, since the last chunk then has no choices. Calls through `with_raw_response` / `with_streaming_response` are not measured.
-- **Content**, only when `TELEMETRY_CAPTURE_MESSAGE_CONTENT=true` and the application hands it to the SDK (`trace_include_sensitive_data`): the package writes it in the OpenTelemetry GenAI names, as JSON. On `llm_call`: `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`; on `tool_call`: `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`; on `agent_run`: the question (last user message of the first call) and the last answer. Messages follow the convention's format (`role`, `parts` of type `text`, `tool_call`, `tool_call_response`). Summary events never carry any. The collector decides where this content goes: every span of an application that captures it carries `message_content.captured=true`, whatever its instrumentation (`false` otherwise: `TELEMETRY_CAPTURE_MESSAGE_CONTENT` is required), and the collector sends to the content tool the traces that carry it, and only those.
-- **Classification**, done by the package on the question (last user message of the first model call), whether content is on or not; only the labels leave, on `agent_run` and the summary: `request.language` (lingua-py, locally), `request.intent` (keyword rules), `request.complexity` (`single_step` \| `multi_step`, inferred from the trace).
-- **Derived attributes**: `tool.args_hash` (truncated SHA-256 of the tool and its arguments as received, keys sorted: groups repeated calls), `agent.handoff_index` (back-and-forths between agents), `session.tool_sequence` (the tools of one question, in order); paths over the whole session are in the per-tool-call event (below).
-- **Lists**: never a string with a home-made separator nor an array of arrays. What is searched in Tempo: a native OpenTelemetry array of a single type (`session.tool_sequence`, `tool.chain`; TraceQL finds an element in it). The detail the dashboards read: a list of objects (`plan.plans`, `plan.marks`, the use OpenTelemetry intends for complex values). Loki keeps both as JSON text.
-- **Transport and size**: OTLP/HTTP (an OTLP receiver accepts 20 MB per HTTP request, 4 MB per gRPC message); batch size and attribute length are OpenTelemetry's, set by the standard `OTEL_*` variables.
-
-## Summary event
-
-One OTLP log per `agent_run`, `EventName = agent_run.summary`, **never sampled, without content**: the source of exact counts. Fields: the correlation, `session.turn_index`, the classification, `gen_ai.agent.name` (entry agent), `run.final_agent`, `run.status`, `run.started_at_s` / `ended_at_s`, `run.hour_local`, counters (`run.spans`, `run.llm_calls`, `run.tool_calls`, `run.tool_errors`, `run.turns`, `run.handoffs`, `run.mcp_list_tools`), the tokens, `session.tool_sequence`, `error.type`, and the `plan.*` fields if the run declared a plan. The event's name is in the log record's `EventName` field (the `event.name` attribute is deprecated and never set).
-
-## Per-model-call event
-
-One OTLP log per `llm_call`, `EventName = llm_call.summary`, **never sampled, without content**: where the input tokens go, per agent and per model, and whether the start of the request stays stable (prompt cache). Fields: the correlation, `session.turn_index`, `gen_ai.agent.name` (the calling agent), `run.llm_call_index` (the call's rank in the message), `gen_ai.request.model`, the tokens (`gen_ai.usage.input_tokens`, `output_tokens`, `cache_read.input_tokens`, `cache_creation.input_tokens`, `reasoning.output_tokens`, as the provider returns them), `error.type`, and the **request's shape**, also on the `llm_call` span:
-
-| Attribute | Measures |
+| Anomaly | When |
 |---|---|
-| `llm.request.instructions.size` | system instructions (and `system` / `developer` messages) |
-| `llm.request.tools.size` | definitions of the tools offered to the model, handoffs included (name, description, schema) |
-| `llm.request.messages.size` | all messages: the user's, the model's, its tool calls and the tool results |
-| `llm.request.messages.growth` | `messages.size` minus that of the previous call of the same message (absent on the first call: no state from one message to the next): what each call adds (a tool call and its result), negative if the application compresses the history |
-| `llm.request.instructions.hash` / `tools.hash` | fingerprints (truncated SHA-256) of the system prompt and of the tool definitions |
-| `llm.request.prefix.changed` | what changed since the same agent's previous call in the message: `none`, `instructions`, `tools` or `both` (absent on its first call) |
+| `steps_without_plan` | a step marked for no reported plan |
+| `empty_plan` | a plan without steps |
+| `not_finished` | a step never marked |
+| `cancelled_steps` | a step given up, and never done |
+| `extra_marks` | a step marked twice, or outside the plan |
 
-The three parts are those of the GenAI conventions' content attributes (`gen_ai.system_instructions`, `gen_ai.tool.definitions`, `gen_ai.input.messages`), which carry the text: the package keeps only their size. Sizes are **characters** of the JSON sent, not tokens: independent of the provider, without a tokenizer. The growth compares each session with itself: its average per message and call rank does not mix sessions that stop at different calls, which an average (or a percentile) of the sizes would. The fingerprints do not change as long as the start of an agent's request stays the same: if they change from one call to the next (a random path in the instructions…), the provider's cache cannot work, and the fingerprint that changes tells which part moves. Count `llm.request.prefix.changed` rather than the fingerprints: a prompt that changes on every call would give one series per call. Unrelated to `tool.args_hash`, the fingerprint of a tool call, which spots a repeated call. Measured just before the call, by `instrument_model_provider` or an instrumented OpenAI client, on a neutral shape ([`request_shape.py`](../src/ohmnicall/core/analysis/request_shape.py)). A model plugged directly into the agent (without the `RunConfig`'s model provider) is not measured.
+## Events
 
-## Per-tool-call event
+One log per run, model call and tool call, **never sampled**: the source of exact counts. The name is in the log's `EventName` field.
 
-One OTLP log per `tool_call`, `EventName = tool_call.summary`, **never sampled, without content**: the event log of tool paths (frequent sequences, heat map, graph; readable by a *process mining* tool: case = session, activity = tool, order = `session.turn_index` then `run.tool_index`). Fields: the correlation, `session.turn_index` (message number), `gen_ai.agent.name` (calling agent, also on the `tool_call` span), `tool.qualified_name`, `tool.mcp_server`, `tool.args_hash`, `run.tool_index` (rank in the message), `tool.chain` (the last 10 tools of the message at most, this call included: its second to last is the previous tool), `plan.number` (current plan, 0 = none), `plan.step_index` and `plan.step_mark_status` (if the call marks a step), `error.type` on failure.
+| Event | Fields, besides `user.id`, `session.id`, `trace.origin`, `session.turn_index`, `error.type` and `exception.type` |
+|---|---|
+| `agent_run.summary` | the root's attributes (`gen_ai.agent.name`, `run.status`, tokens, `session.tool_sequence`, `request.*`, `plan.*`) and the `run.*` fields below |
+| `llm_call.summary` | `gen_ai.agent.name`, `gen_ai.request.model`, the tokens, `llm.request.*`, `run.llm_call_index` |
+| `tool_call.summary` | `gen_ai.agent.name`, `tool.*`, `plan.number`, `plan.step_index`, `plan.step_mark_status`, `run.tool_index`, `tool.chain` |
+| `telemetry.issue` | none of these: a problem of the package or of its wiring, in the log's text |
 
-Paths stop at the message: the first tool of a message answers a new user question, it does not follow the last tool of the previous message. The package therefore keeps nothing from one message to the next.
+| Field | Event | Value |
+|---|---|---|
+| `run.final_agent` | `agent_run.summary` | the agent that answered |
+| `run.started_at_s`, `run.ended_at_s` | `agent_run.summary` | Unix time |
+| `run.hour_local` | `agent_run.summary` | the hour it ended, in Paris |
+| `run.spans`, `run.llm_calls`, `run.tool_calls`, `run.tool_errors`, `run.turns`, `run.handoffs`, `run.mcp_list_tools` | `agent_run.summary` | counts, sub-agents included |
+| `run.llm_call_index` | `llm_call.summary` | the call's rank in the run |
+| `run.tool_index` | `tool_call.summary` | the call's rank in the run |
+| `tool.chain` | `tool_call.summary` | the run's last 10 tools, this one included (`string[]`) |
+
+The application's own logs are never sent.
 
 ## Metrics
 
-- **Allowed labels**: `service.namespace`, `service.name`, agent, model, `tool.qualified_name`, `trace.origin`, low-cardinality statuses (`status_code`, `error.type`).
-- **Forbidden as labels**: `user.id`, `session.id`, trace identifiers, `tool.args_hash`, `tool.chain`, the ranks, any free text.
-- **Emitted**: `gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, with exemplars on `llm_call`.
+| Metric | Unit | Labels |
+|---|---|---|
+| `gen_ai.client.operation.duration` | seconds | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `trace.origin`, `error.type` |
+| `gen_ai.client.token.usage` | tokens | the same, and `gen_ai.token.type` (`input`, `output`) |
 
-## Application logs
+Histograms, one measure per `llm_call`, with exemplars. Never a label: a user, a session, a fingerprint, a rank, an exception's class, a free text.
 
-Loki holds telemetry only. The package's own logs always leave over OTLP, correlated (`trace_id`, `span_id`): it sends them through OpenTelemetry's Logs API, so the application's logging configuration (levels, `logging.disable`, `dictConfig`) never stops them; it also writes them to Python's `logging`, logger `ohmnicall`, for the console. Of the other Python logs, only OpenTelemetry's leave: `setup()` narrows the standard instrumentation (`opentelemetry-instrumentation-logging`) to the `opentelemetry` loggers. The application's logs, its libraries' included, stay where it sends them (console, files), whatever it logs with (`logging`, loguru…) and however it configures it. Never any content or clear identifier in the text of the package's log messages.
+## Costs
 
-**Package health**: the package's own warnings and errors (among them a second run for the same message, run again outside `run()`), and what stops the application at start-up (a destination refused), carry `EventName = telemetry.issue`. Its information (the line `Telemetry adapters: …` at start-up) has no event name. Those of the OpenTelemetry SDK keep their logger (`scope_name` `opentelemetry.*`).
+The package computes none: the LiteLLM proxy does. Each model call tells it whose call it is, in HTTP headers:
+
+| Header | Value | LiteLLM column |
+|---|---|---|
+| `x-litellm-end-user-id` | `user.id` | `end_user` |
+| `x-litellm-session-id` | `session.id` | `session_id` |
+| `x-litellm-agent-id` | the agent's name | `agent_id` |
+| `x-litellm-tags` | `origin:user` or `origin:background` | `request_tags` |
+
+## Names
+
+| Name | Rule | Example |
+|---|---|---|
+| tool | `tool.<name>`, or `tool.<mcp-server>.<name>` | `tool.grid.run_loadflow` |
+| its MCP server | lowercase, no accents, `_` for any character but letters, digits, `_` and `-` | `PyPowsybl MCP Server` → `pypowsybl_mcp_server` |
+| its own name | the same, its case kept | `Network.getInfo` → `Network_getInfo` |
+| agent | ASCII: no accents | `Rédacteur` → `Redacteur` |
+| `service.name`, `service.namespace` | the MCP server's rule, dots allowed in `service.name`: a `telemetry.issue` if not followed, never rewritten | `chat2grid.app` |
+
+## Differences from OpenTelemetry
+
+| OpenTelemetry | The package |
+|---|---|
+| span names with the tool, agent or model in them | fixed names: one query finds every tool call |
+| `gen_ai.provider.name` | not set: behind a proxy, the provider is not known |
+| GenAI conventions v0.1.0, which rename the token metric and the cache write tokens | the names before it |

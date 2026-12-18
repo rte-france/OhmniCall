@@ -10,7 +10,7 @@ has its status on the tool call that marks it, its tool_call.summary event and t
 import pytest
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     PLAN_MARKS,
     PLAN_STEP_INDEX,
     PLAN_STEP_MARK_STATUS,

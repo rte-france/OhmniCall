@@ -6,7 +6,7 @@
 
 [project]
 name = "ohmnicall"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared OpenTelemetry instrumentation for LLM agent applications: traces, metrics and logs following one convention"
 readme = "README.md"
 license = "MPL-2.0"
@@ -39,14 +39,18 @@ dependencies = [
     "pydantic-settings>=2.16",
     # Time zone database for zoneinfo (absent on Windows and slim images).
     "tzdata>=2025.2",
+    # Wraps the SDKs' methods and objects in place; 2.4: is_wrapped_by, which tells the package's own wrappers apart.
+    "wrapt>=2.4,<3",
+    # Reads the package's extras (the requirements of each SDK's adapter) in its installed metadata.
+    "packaging>=24",
 ]
 
 [project.optional-dependencies]
 # One extra per supported SDK: the application installs the adapter of the SDKs it uses.
 # The openai-agents adapter reads the SDK's span data: a new minor release is checked before it is allowed.
 openai-agents = ["openai-agents>=0.24,<0.25"]
-# The OpenAI SDK alone (instrument_client); wrapt keeps the SDK's stream objects as they are.
-openai = ["openai>=3.49,<4", "wrapt>=1.14,<3"]
+# The OpenAI SDK alone (instrument_client).
+openai = ["openai>=3.49,<4"]
 # Pydantic AI's capability hooks: the package adds one capability per agent. 2.68: its retry parts.
 pydantic-ai = ["pydantic-ai-slim>=2.68,<3"]
 # One extra per web framework, for its instrument_<framework>(app): its OpenTelemetry instrumentation, not the
@@ -97,12 +101,16 @@ target-version = "py312"
 # RUF067: no code in an __init__.py, only its docstring and re-exports.
 # SLF001: no access to another object's private member (`obj._name`), a module's included.
 # N: PEP 8's names (pep8-naming): CapWords for a class, lowercase for a function, a variable or an instance.
-select = ["E", "F", "I", "N", "UP", "B", "C", "PLR2004", "RUF067", "SLF001"]
+# TID251: no typing.Any, which turns the type checking off for all it touches.
+select = ["E", "F", "I", "N", "UP", "B", "C", "PLR2004", "RUF067", "SLF001", "TID251"]
 # N818 (an exception's name ends in Error) is not about case: the tests name their exceptions as applications do.
 ignore = ["N818"]
 # RUF067 is a preview rule: only the preview rules selected by their code apply.
 preview = true
 explicit-preview-rules = true
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Give the SDK's own type, AttributeValue for an OpenTelemetry attribute, or object for a value only passed on or tested."
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15  # as Pydantic AI
@@ -141,6 +149,10 @@ reportUnusedImport = "warning"
 reportUnusedVariable = "warning"
 reportUnusedClass = "warning"
 reportUnusedFunction = "warning"
+# The package's code gives every type: a parameter without one, or a generic without its own (dict, Callable), is an Any.
+executionEnvironments = [
+  { root = "src", reportMissingParameterType = "error", reportMissingTypeArgument = "error" },
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -148,5 +160,5 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # The package's own pytest plugin (ohmnicall.pytest_plugin), as in an application's tests.
 ohmnicall_setup = true
-# pytester runs the plugin's own tests in a pytest of their own; an unknown option here stops the tests.
-addopts = ["-p", "pytester", "--strict-config"]
+# An unknown option here stops the tests.
+addopts = ["--strict-config"]

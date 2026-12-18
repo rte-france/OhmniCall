@@ -9,13 +9,8 @@ real in the cross-SDK and openai-agents error tests)."""
 
 from http import HTTPStatus
 
-from ohmnicall.core.conventions import ErrorType
-from ohmnicall.core.errors.rules import (
-    ErrorRule,
-    Field,
-    match_openai_agents_error_rules,
-    match_response_error_rules,
-)
+from ohmnicall._core.conventions import ErrorType
+from ohmnicall._core.errors.rules import ErrorRule, Field, match_response_error_rules
 
 
 class ResponseError(Exception):
@@ -39,11 +34,6 @@ def test_a_rule_reads_one_attribute_of_the_exception():
 def test_a_message_rule_ignores_case():
     rule = ErrorRule(Field.MESSAGE, "Blocked", ErrorType.CONTENT_FILTERED)
     assert rule.match_by_exception(ResponseError("the prompt was BLOCKED"))
-    assert rule.match_by_error_message("the prompt was blocked")
-
-
-def test_only_a_message_rule_is_found_in_an_error_message():
-    assert not ErrorRule(Field.TYPE, "too_long", ErrorType.CONTEXT_LENGTH_EXCEEDED).match_by_error_message("too_long")
 
 
 def test_the_response_error_rules():
@@ -80,6 +70,20 @@ def test_a_rule_follows_a_dotted_path_and_a_missing_attribute_does_not_match():
     assert not rule.match_by_exception(ResponseError("x", status_code=429))  # no response
 
 
+class NoResponseError(ResponseError):
+    """An error whose response property raises when there is none (Pydantic AI's run errors)."""
+
+    @property
+    def response(self) -> Response:
+        raise ValueError("No response found in the message history")
+
+
+def test_an_attribute_that_raises_is_a_missing_attribute():
+    error = NoResponseError("x", status_code=HTTPStatus.REQUEST_TIMEOUT)
+    assert not ErrorRule(Field.RESPONSE_STATUS, HTTPStatus.REQUEST_TIMEOUT, ErrorType.TIMEOUT).match_by_exception(error)
+    assert match_response_error_rules(error) == ErrorType.TIMEOUT  # the rules after it still apply
+
+
 def test_a_rule_for_one_class_ignores_the_others():
     rule = ErrorRule(Field.CODE, -32000, ErrorType.UNAVAILABLE, CodeError)
     assert rule.match_by_exception(CodeError(-32000))
@@ -105,8 +109,3 @@ def test_a_502_or_503_is_unavailable_whatever_its_class():
     # LiteLLM's ServiceUnavailableError and BadGatewayError derive from the OpenAI client's APIStatusError only.
     for status in (HTTPStatus.BAD_GATEWAY, HTTPStatus.SERVICE_UNAVAILABLE):
         assert match_response_error_rules(ResponseError("x", status_code=status)) == ErrorType.UNAVAILABLE
-
-
-def test_the_openai_agents_error_rules():
-    assert match_openai_agents_error_rules("Max turns (3) exceeded") == ErrorType.MAX_TURNS
-    assert match_openai_agents_error_rules("failure") is None

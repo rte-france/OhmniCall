@@ -7,13 +7,22 @@
 """A tool that catches its own error and answers the model with a text, whatever the SDK: telemetry.tool_failed
 marks the call failed, with its error type; the run goes on and stays ok."""
 
+import asyncio
 import contextlib
 import logging
 
 import pytest
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import ERROR_TYPE, RUN_STATUS, RUN_TOOL_ERRORS, ErrorType, RunStatus, SpanName
+from ohmnicall._core.conventions import (
+    ERROR_TYPE,
+    RUN_STATUS,
+    RUN_TOOL_ERRORS,
+    TOOL_QUALIFIED_NAME,
+    ErrorType,
+    RunStatus,
+    SpanName,
+)
 from ohmnicall.openai import run
 from tests.cross_sdk import scenarios
 from tests.cross_sdk.scenarios import RUNNERS
@@ -92,6 +101,25 @@ async def test_the_last_tool_failed_before_raising_gives_the_type(ohmnicall_tele
         await RUNNERS[sdk](FakeOpenAI(tool_call_message("weather", city="Lyon")))
     (tool,) = tool_calls(ohmnicall_telemetry)
     assert tool.attributes[ERROR_TYPE] == ErrorType.RATE_LIMITED
+
+
+async def test_a_failed_call_left_behind_is_abandoned(ohmnicall_telemetry):
+    """The run ends while the tool, which has reported a failure, is still at work: its call never ended."""
+    never = asyncio.Event()
+
+    @telemetry.traced_tool
+    async def slow_weather() -> str:
+        telemetry.tool_failed(ErrorType.INVALID_PARAMETERS)
+        await never.wait()
+        return "12 °C"
+
+    with run(scenarios.AGENT):
+        left_behind = asyncio.create_task(slow_weather())
+        await asyncio.sleep(0)
+    left_behind.cancel()
+    (tool,) = tool_calls(ohmnicall_telemetry)
+    assert tool.attributes[ERROR_TYPE] == ErrorType.ABANDONED
+    assert tool.attributes[TOOL_QUALIFIED_NAME] == "tool.slow_weather"
 
 
 async def test_outside_a_tool_call_nothing_is_recorded_and_it_is_a_telemetry_issue(ohmnicall_telemetry, caplog):

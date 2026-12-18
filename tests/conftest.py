@@ -13,11 +13,11 @@ import os
 
 import pytest
 
-from ohmnicall.core.conventions import TRACE_PROVENANCE, EventName, Provenance, SpanName
-from ohmnicall.core.errors import classes
-from ohmnicall.core.recording.recorder import Recorder
-from ohmnicall.core.state import get_recorder
-from tests.application_errors import APPLICATION_ERROR_CLASSES
+from ohmnicall._core.conventions import TRACE_PROVENANCE, EventName, Provenance, SpanName
+from ohmnicall._core.errors import classes
+from ohmnicall._core.recording.recorder import Recorder
+from ohmnicall._core.state import get_recorder
+from tests.application_errors import APPLICATION_ERROR_CLASSES, SESSION_ERROR_CLASSES
 
 # The resource of the test application, read by setup().
 os.environ.update({"OTEL_SERVICE_NAME": "test.app", "OTEL_RESOURCE_ATTRIBUTES": "service.namespace=test"})
@@ -31,6 +31,12 @@ REQUIRED = {
     "PSEUDONYMIZATION_KEY": "a-key",
     "TELEMETRY_CAPTURE_MESSAGE_CONTENT": "false",
 }
+
+
+@pytest.fixture(scope="session")
+def ohmnicall_error_classes():
+    """The table the session's setup() starts with: redefined here, as an application's conftest.py gives its own."""
+    return SESSION_ERROR_CLASSES
 
 
 @pytest.fixture
@@ -78,5 +84,5 @@ def application_error_classes(set_application_error_classes) -> None:
 
 @pytest.fixture
 def otlp_logs(ohmnicall_telemetry):
-    """The package's own problems (telemetry.issue), sent through OpenTelemetry's Logs API (core/logger.py)."""
+    """The package's own problems (telemetry.issue), sent through OpenTelemetry's Logs API (_core/logger.py)."""
     return lambda: ohmnicall_telemetry.summaries(EventName.TELEMETRY_ISSUE)

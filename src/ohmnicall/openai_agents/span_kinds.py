@@ -5,7 +5,7 @@
 #  SPDX-License-Identifier: MPL-2.0
 
 """openai-agents' span kinds, by their span data class (openai-agents 0.24): the convention's span name, and the error
-type of a failed span when no rule names the failure."""
+type of a failed span when nothing classifies the failure."""
 
 from agents.tracing.span_data import (
     AgentSpanData,
@@ -20,7 +20,7 @@ from agents.tracing.span_data import (
     TurnSpanData,
 )
 
-from ..core.conventions import ErrorType, SpanName
+from .._core.conventions import ErrorType, SpanName
 
 # The SDK's span kinds, by their span data class; any other kind is a custom span.
 KINDS: dict[type[SpanData], SpanName] = {
@@ -34,7 +34,7 @@ KINDS: dict[type[SpanData], SpanName] = {
     MCPListToolsSpanData: SpanName.MCP_LIST_TOOLS,
     GuardrailSpanData: SpanName.GUARDRAIL,
 }
-# The error type of a failed span, when no rule names the failure.
+# The error type of a failed span, when nothing classifies the failure (else _OTHER).
 ERROR_TYPES: dict[type[SpanData], ErrorType] = {
     GenerationSpanData: ErrorType.MODEL,
     ResponseSpanData: ErrorType.MODEL,

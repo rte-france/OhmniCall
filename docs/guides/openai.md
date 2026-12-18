@@ -67,7 +67,7 @@ async def answer(question: str) -> str:
     )
     return response.output_text
 ```
-- An exception leaving the run fails it (`run.status=error`) and goes on unchanged; an error caught inside leaves it `ok`: see [Failed runs](getting-started.md#failed-runs). A failed model call takes the type of the OpenAI client's exception (`rate_limited`, `unavailable`, `timeout`, `request_rejected`…), or of what LiteLLM's proxy says (`context_length_exceeded`, `content_filtered`…): [Type errors](getting-started.md#type-errors). A cancelled run is interrupted (`run.status=interrupted`).
+- An exception leaving the run fails it (`run.status=error`) and goes on unchanged; an error caught inside leaves it `ok`: see [Failed runs](getting-started.md#failed-runs). A failed model call takes the type of the OpenAI client's exception (`rate_limited`, `unavailable`, `timeout`, `request_rejected`…), or of what LiteLLM's proxy says (`context_length_exceeded`, `content_filtered`…): [Type errors](getting-started.md#type-errors). An answer the client returns without raising fails the call too, `model_behavior`, when it cannot be used: a Responses answer `failed` or `incomplete`, a stream ending on an `error` event, a Chat Completions answer stopped at the token limit while still empty. A cancelled run is interrupted (`run.status=interrupted`).
 - A run inside a run is the same run.
 
 ## Tools of the application's own loop

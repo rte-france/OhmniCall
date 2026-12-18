@@ -7,16 +7,16 @@
 """The functions the application calls: instrument_client() on each client it builds, run() around its code."""
 
 import functools
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Awaitable, Callable
 
 from openai import AsyncOpenAI, OpenAI
 from pydantic import InstanceOf, validate_call
 
-from ..core.api.runs import Run
-from ..core.recording import Recorder
-from ..core.state import get_recorder
-from ..core.util.wrapping import wrap_instance_method
+from .._core.api.runs import Run
+from .._core.recording import Recorder
+from .._core.state import get_recorder
+from .._core.util.iterators import generators_to_lists
+from .._core.util.wrapping import wrap_instance_method
 from .client import Api, Call, finish
 
 
@@ -32,7 +32,15 @@ def run(name: str) -> Run:
     return Run(name)
 
 
-async def _async_call(api: Api, recorder: Recorder, wrapped: Callable, instance: Any, args: tuple, kwargs: dict) -> Any:
+async def _async_call(
+    api: Api,
+    recorder: Recorder,
+    wrapped: Callable[..., Awaitable[object]],
+    instance: object,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> object:
+    kwargs = generators_to_lists(kwargs)  # read by the package, then sent by the client
     call = Call.start(recorder, api, kwargs)
     if call is None:
         return await wrapped(*args, **kwargs)
@@ -45,7 +53,15 @@ async def _async_call(api: Api, recorder: Recorder, wrapped: Callable, instance:
     return finish(call, result)
 
 
-def _call(api: Api, recorder: Recorder, wrapped: Callable, instance: Any, args: tuple, kwargs: dict) -> Any:
+def _call(
+    api: Api,
+    recorder: Recorder,
+    wrapped: Callable[..., object],
+    instance: object,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> object:
+    kwargs = generators_to_lists(kwargs)  # read by the package, then sent by the client
     call = Call.start(recorder, api, kwargs)
     if call is None:
         return wrapped(*args, **kwargs)

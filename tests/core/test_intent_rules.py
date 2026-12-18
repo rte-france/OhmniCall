@@ -8,8 +8,8 @@
 
 import re
 
-from ohmnicall.core.analysis.intent_rules import IntentRule, match_intent_rules
-from ohmnicall.core.conventions import Intent
+from ohmnicall._core.analysis.intent_rules import IntentRule, match_intent_rules
+from ohmnicall._core.conventions import Intent
 
 
 def test_an_intent_rule_reads_keywords_or_a_pattern():

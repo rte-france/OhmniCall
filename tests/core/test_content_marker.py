@@ -13,8 +13,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import MESSAGE_CONTENT_CAPTURED
-from ohmnicall.core.recording.content_marker import ContentMarkerSpanProcessor
+from ohmnicall._core.conventions import MESSAGE_CONTENT_CAPTURED
+from ohmnicall._core.recording.content_marker import ContentMarkerSpanProcessor
 from ohmnicall.pytest_fixtures import NO_EXPORTER
 
 OTHER_INSTRUMENTATION = "opentelemetry.instrumentation.httpx"

@@ -6,14 +6,15 @@
 
 """An OpenAI server in memory, for the adapters' tests: Chat Completions and Responses, streamed or not."""
 
+import asyncio
 import json
 import uuid
-from typing import Any
+from typing import override
 
 from httpx2 import AsyncClient, MockTransport, Request, Response
 from openai import AsyncOpenAI
 
-ANSWER: dict[str, Any] = {"role": "assistant", "content": "It is 12 °C."}
+ANSWER: dict = {"role": "assistant", "content": "It is 12 °C."}
 RESPONSES_USAGE = {
     "input_tokens": 120,
     "output_tokens": 15,
@@ -31,6 +32,7 @@ CHAT_USAGE = {
 SSE = {"content-type": "text/event-stream"}
 # The server answers with a dated version of the model requested, as OpenAI does for an alias.
 SERVED_VERSION = "-2026-01-01"
+SLOW_ANSWER_S = 5.0  # SlowOpenAI's answer: much later than the time limit a test sets
 
 
 class FakeOpenAI:
@@ -57,11 +59,11 @@ class FakeOpenAI:
         finish = "tool_calls" if answer.get("tool_calls") else "stop"
         chunk = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": body["model"] + SERVED_VERSION}
         if body.get("stream"):
-            delta = {
-                **answer,
-                "tool_calls": [{"index": i, **call} for i, call in enumerate(answer.get("tool_calls") or [])] or None,
-            }
-            chunks = [{**chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}]
+            chunks = [
+                {**chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                for delta in streamed_deltas(answer)
+            ]
+            chunks.append({**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
             if (body.get("stream_options") or {}).get("include_usage"):
                 chunks.append({**chunk, "choices": [], "usage": CHAT_USAGE})
             text = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
@@ -120,6 +122,39 @@ class FakeOpenAI:
         ]
         text = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
         return Response(200, text=text, headers=SSE)
+
+
+class SlowOpenAI(FakeOpenAI):
+    """The in-memory server, answering after SLOW_ANSWER_S."""
+
+    @override
+    async def __call__(self, request: Request) -> Response:  # type: ignore[override]
+        await asyncio.sleep(SLOW_ANSWER_S)
+        return super().__call__(request)
+
+
+class FailingOpenAI(FakeOpenAI):
+    """The in-memory server, failing every model call with an HTTP status."""
+
+    def __init__(self, status: int, error: dict | None = None) -> None:
+        super().__init__()
+        self.status, self.error = status, error or {"message": "failure", "type": "server_error"}
+
+    @override
+    def __call__(self, request: Request) -> Response:
+        self.requests.append(request)
+        return Response(self.status, json={"error": self.error})
+
+
+def streamed_deltas(answer: dict) -> list[dict]:
+    """A Chat Completions answer in pieces, as OpenAI streams it: its message, each tool call without its arguments,
+    then the arguments."""
+    calls = list(enumerate(answer.get("tool_calls") or []))
+    if not calls:
+        return [answer]
+    named = [{"index": i, **call, "function": {**call["function"], "arguments": ""}} for i, call in calls]
+    arguments = [{"index": i, "function": {"arguments": call["function"]["arguments"]}} for i, call in calls]
+    return [{**answer, "tool_calls": named}, {"tool_calls": arguments}]
 
 
 def async_client(server: FakeOpenAI) -> AsyncOpenAI:

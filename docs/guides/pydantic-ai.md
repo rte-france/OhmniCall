@@ -58,8 +58,9 @@ def get_weather(city: str) -> str:
     return "sunny"
 ```
 
-- `ModelRetry` is a failed tool call (`error.type=tool_error`) the model may recover from: the run goes on.
-- Any other exception ends the run, as Pydantic AI does: the `tool_call` and the run fail, and both take the exception's type (here `unavailable`, from the application's table), else `tool_error` and `_OTHER`.
+- `ModelRetry` is a failed tool call (`error.type=tool_error`) the model may recover from: the run goes on. So is `ToolFailed`.
+- `ApprovalRequired` and `CallDeferred` are not failures: the tool call waits for an approval or an answer from outside the run, and the run that ends on it is `ok`. Nor is `SkipToolExecution`, a hook's answer instead of the tool's.
+- Any other exception ends the run, as Pydantic AI does: the `tool_call` and the run fail, and both take the exception's type (here `unavailable`, from the application's table), else `tool_error` and `_OTHER`. One exception: a sub-agent's `RunCancelled`, which Pydantic AI answers to the model as a failed call.
 - A tool that answers its failure as text, without raising, calls `telemetry.tool_failed(...)` ([Type errors](getting-started.md#type-errors)).
 - `@telemetry.traced_tool` is not needed on Pydantic AI tools (it does no harm).
 
@@ -143,6 +144,10 @@ with run():
 ```
 
 A streamed run left before its end is recorded as interrupted, with nothing to call; in `run()`, unless a later agent run in it succeeds (the last one decides).
+
+So is a run the application cancels (`cancel()` on the run or its `RunContext`), whether the `RunCancelled` Pydantic AI raises leaves `run()` or is caught in it. An application for which it is a failure lists `RunCancelled` in its table ([Type errors](getting-started.md#type-errors)). The run's own time limit (`timeout=`) is an error, `timeout`.
+
+A sub-agent cut short in a tool (cancelled, or a time limit around it) does not interrupt the message's run, which goes on without its answer.
 
 ## Run errors
 

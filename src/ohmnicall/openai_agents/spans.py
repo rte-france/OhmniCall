@@ -4,47 +4,42 @@
 #  file, You can obtain one at http://mozilla.org/MPL/2.0/.
 #  SPDX-License-Identifier: MPL-2.0
 
-"""What the processor reads from an openai-agents span: its usage, error type, tool call fingerprint and model call
-content."""
+"""What the processor reads from an openai-agents span: its usage, tool call fingerprint and model call content."""
 
 import json
-from typing import Any
+from collections.abc import Mapping
 
-from agents.tracing import SpanError
-from agents.tracing.span_data import GenerationSpanData, SpanData
+from agents.tracing.span_data import GenerationSpanData, ResponseSpanData
 
-from ..core.analysis import content, fingerprint
-from ..core.analysis.fingerprint import Fingerprint
-from ..core.conventions import ErrorType
-from ..core.errors.rules import match_openai_agents_error_rules
-from ..core.recording import Usage
-from .span_kinds import ERROR_TYPES
-
-# openai-agents gives a span's error as text only, never the exception: its fixed span messages and its exceptions'
-# texts (in the error's data when the run traces sensitive data) name the failure (core/errors/rules.py).
-_EXCEPTION_TEXT = "error"  # the key of the exception's text in a span error's data
+from .._core.analysis import content, fingerprint
+from .._core.analysis.fingerprint import Fingerprint
+from .._core.recording import Usage
 
 
-def usage(usage: dict[str, Any] | None) -> Usage | None:
+def _tokens(usage: Mapping[str, object], field: str) -> int | None:
+    """The number of tokens in a field of the usage, None when it is not reported."""
+    tokens = usage.get(field)
+    return tokens if isinstance(tokens, int) else None
+
+
+def _token_details(usage: Mapping[str, object], field: str) -> Mapping[str, object]:
+    """The breakdown of the tokens in a field of the usage, empty when it is not reported."""
+    details = usage.get(field)
+    return details if isinstance(details, Mapping) else {}
+
+
+def usage(usage: Mapping[str, object] | None) -> Usage | None:
     """A Chat Completions or Responses usage dict, as the SDK keeps it."""
     if not usage:
         return None
-    input_details = usage.get("input_tokens_details") or {}
+    input_details = _token_details(usage, "input_tokens_details")
     return Usage(
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-        cached_tokens=int(usage.get("cached_input_tokens", input_details.get("cached_tokens", 0)) or 0),
-        cache_write_tokens=input_details.get("cache_write_tokens"),
-        reasoning_tokens=(usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+        input_tokens=_tokens(usage, "input_tokens") or 0,
+        output_tokens=_tokens(usage, "output_tokens") or 0,
+        cached_tokens=_tokens(usage, "cached_input_tokens") or _tokens(input_details, "cached_tokens") or 0,
+        cache_write_tokens=_tokens(input_details, "cache_write_tokens"),
+        reasoning_tokens=_tokens(_token_details(usage, "output_tokens_details"), "reasoning_tokens"),
     )
-
-
-def error_type(data: SpanData, error: SpanError) -> ErrorType:
-    details = error["data"] or {}
-    error_message = f"{error['message']} {details.get(_EXCEPTION_TEXT, '')}"
-    if error_type := match_openai_agents_error_rules(error_message):
-        return error_type
-    return ERROR_TYPES.get(type(data), ErrorType.OTHER)
 
 
 def args_hash(tool: str, mcp_server: str | None, arguments: str | None) -> Fingerprint | None:
@@ -61,14 +56,25 @@ def args_hash(tool: str, mcp_server: str | None, arguments: str | None) -> Finge
     return fingerprint.args_hash(tool, parsed, mcp_server)
 
 
-def llm_content(data: Any) -> dict[str, str]:
+def _answer_content(answer: Mapping[str, object]) -> dict[str, str]:
+    """The content of the model's answer to a Chat Completions call, which the SDK keeps as a dict:
+    - received whole, OpenAI's ChatCompletionMessage;
+    - streamed, OpenAI's Response, whose `output` lists the answer's items."""
+    output_items = answer.get("output")
+    if isinstance(output_items, list):
+        return content.response_output(output_items)
+    return content.chat_output([answer])
+
+
+def llm_content(data: GenerationSpanData | ResponseSpanData) -> dict[str, str]:
     """A model call's content in the GenAI names (empty unless the SDK hands it over)."""
     attributes: dict[str, str] = {}
     if isinstance(data, GenerationSpanData):
         if data.input:
             attributes.update(content.chat_input(data.input))
         if data.output:
-            attributes.update(content.chat_output(data.output))
+            (answer,) = data.output  # the SDK keeps one answer per call
+            attributes.update(_answer_content(answer))
     else:  # response (Responses API)
         response = getattr(data, "response", None)
         if data.input:

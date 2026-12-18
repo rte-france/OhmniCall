@@ -18,7 +18,7 @@ from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai.models.test import TestModel
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import SpanName
+from ohmnicall._core.conventions import SpanName
 from ohmnicall.openai_agents import instrument_mcp_server, run
 from ohmnicall.pydantic_ai import run as pydantic_ai_run
 from ohmnicall.pydantic_ai import telemetry_capability

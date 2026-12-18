@@ -6,6 +6,7 @@
 
 """One agent run through the package, on the in-memory OpenAI server: spans, events and the request's shape."""
 
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import override
 
 import pytest
@@ -14,21 +15,25 @@ from agents import (
     Model,
     ModelProvider,
     ModelResponse,
+    ModelSettings,
+    ModelTracing,
+    MultiProvider,
     OpenAIProvider,
     RunConfig,
     Runner,
     Usage,
     function_tool,
 )
+from agents.items import TResponseStreamEvent
 from agents.models import get_default_model
 from agents.tracing import custom_span, generation_span
 from httpx2 import AsyncClient, MockTransport, Request, Response
 from openai import AsyncOpenAI, InternalServerError
-from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+from openai.types.responses import ResponseOutputMessage, ResponseOutputText, ResponseTextDeltaEvent
 
 import ohmnicall as telemetry
 from ohmnicall import openai_agents
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
     GEN_AI_REQUEST_MODEL,
     LLM_REQUEST_INSTRUCTIONS_SIZE,
@@ -48,9 +53,9 @@ from ohmnicall.core.conventions import (
     PrefixChange,
     SpanName,
 )
-from ohmnicall.openai_agents import instrument_model_provider, processor, with_usage
+from ohmnicall.openai_agents import instrument_model, instrument_model_provider, processor, with_usage
 from tests.conftest import package_recorder, run_root
-from tests.fake_openai import FakeOpenAI, answer_message, tool_call_message
+from tests.fake_openai import FakeOpenAI, answer_message, async_client, tool_call_message
 from tests.openai_agents.served import MODEL, run_config
 
 USER, SESSION = "alice", "session-1"  # raw, as the application reports them
@@ -131,6 +136,93 @@ class OwnModel(Model):
         raise NotImplementedError
 
 
+EVENTS: list[TResponseStreamEvent] = [
+    ResponseTextDeltaEvent(
+        type="response.output_text.delta",
+        delta=text,
+        content_index=0,
+        item_id="m",
+        logprobs=[],
+        output_index=0,
+        sequence_number=sequence_number,
+    )
+    for sequence_number, text in enumerate(("It is ", "sunny."))
+]
+
+
+class StreamingModel(Model):
+    """A model whose stream tells when it is closed: its HTTP response, for a real model."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    @override
+    async def get_response(self, *args, **kwargs):
+        raise NotImplementedError
+
+    @override
+    async def stream_response(self, *args, **kwargs) -> AsyncIterator[TResponseStreamEvent]:
+        try:
+            for event in EVENTS:
+                yield event
+        finally:
+            self.closed = True
+
+
+class EventIterator(AsyncIterator[TResponseStreamEvent]):
+    """A stream without aclose(), which the SDK's Model interface does not ask for."""
+
+    def __init__(self) -> None:
+        self._events = iter(EVENTS)
+
+    @override
+    async def __anext__(self) -> TResponseStreamEvent:
+        try:
+            return next(self._events)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+
+class IteratorModel(StreamingModel):
+    """A model whose stream is a plain iterator."""
+
+    @override
+    def stream_response(self, *args, **kwargs):
+        return EventIterator()
+
+
+def streamed_call(model: Model) -> AsyncIterator[TResponseStreamEvent]:
+    """A streamed call of the model, instrumented, as the SDK makes it."""
+    return instrument_model(model).stream_response(
+        None,
+        "Hello",
+        ModelSettings(),
+        [],
+        None,
+        [],
+        ModelTracing.DISABLED,
+        previous_response_id=None,
+        conversation_id=None,
+        prompt=None,
+    )
+
+
+@pytest.mark.usefixtures("ohmnicall_telemetry")
+async def test_a_stream_without_aclose_is_read_to_its_end():
+    assert [event async for event in streamed_call(IteratorModel())] == EVENTS
+
+
+async def test_a_stream_closed_early_closes_the_models_stream_at_once(ohmnicall_telemetry):
+    # The SDK closes the model's stream when it leaves it (aclosing), rather than leave it to garbage collection.
+    model = StreamingModel()
+    stream = streamed_call(model)
+    assert isinstance(stream, AsyncGenerator)  # what the SDK closes
+    async for _ in stream:
+        break
+    await stream.aclose()
+    assert model.closed
+
+
 class OwnModelProvider(ModelProvider):
     def __init__(self, model: Model) -> None:
         self.model = model
@@ -138,6 +230,21 @@ class OwnModelProvider(ModelProvider):
     @override
     def get_model(self, model_name: str | None) -> Model:
         return self.model
+
+
+class DelegatingModel(Model):
+    """A model class of the application's own around another model: it does not tell its model's name."""
+
+    def __init__(self, model: Model) -> None:
+        self._model = model
+
+    @override
+    async def get_response(self, *args, **kwargs):
+        return await self._model.get_response(*args, **kwargs)
+
+    @override
+    def stream_response(self, *args, **kwargs):
+        return self._model.stream_response(*args, **kwargs)
 
 
 class OwnProvider(ModelProvider):
@@ -174,16 +281,79 @@ async def test_a_failed_call_keeps_the_model_requested(ohmnicall_telemetry):
     assert llm.attributes[GEN_AI_REQUEST_MODEL] == "gpt-test"
 
 
+async def test_a_failed_call_of_an_own_model_class_keeps_the_model_requested(ohmnicall_telemetry):
+    sdk_model = OpenAIProvider(openai_client=failing_client(), use_responses=True).get_model("gpt-test")
+    provider = instrument_model_provider(OwnModelProvider(DelegatingModel(sdk_model)))
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with pytest.raises(InternalServerError), openai_agents.run():
+        await Runner.run(
+            Agent(name="assistant", model="gpt-test"), "Hello", run_config=RunConfig(model_provider=provider)
+        )
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert llm.attributes[GEN_AI_REQUEST_MODEL] == "gpt-test"
+
+
+async def test_the_name_the_sdk_gives_its_call_wins_over_the_one_requested(ohmnicall_telemetry):
+    """An own model class does not tell its model's name: the SDK's Chat Completions span does."""
+    sdk_model = OpenAIProvider(openai_client=async_client(FakeOpenAI()), use_responses=False).get_model("gpt-test")
+    provider = instrument_model_provider(OwnModelProvider(DelegatingModel(sdk_model)))
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with openai_agents.run():
+        await Runner.run(Agent(name="assistant", model="fast"), "Hello", run_config=RunConfig(model_provider=provider))
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert llm.attributes[GEN_AI_REQUEST_MODEL] == "gpt-test"
+
+
 async def test_an_agent_without_a_model_requests_the_sdk_default(ohmnicall_telemetry):
     await failing_responses_call(None)
     (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
     assert llm.attributes[GEN_AI_REQUEST_MODEL] == get_default_model()
 
 
-async def test_the_default_of_an_own_provider_is_not_guessed(ohmnicall_telemetry):
+async def test_the_default_of_an_own_provider_is_read_on_its_model(ohmnicall_telemetry):
     await failing_responses_call(None, own_provider=True)
     (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert llm.attributes[GEN_AI_REQUEST_MODEL] == get_default_model()
+
+
+async def test_a_name_neither_requested_nor_told_by_the_model_is_left_out(ohmnicall_telemetry):
+    sdk_model = OpenAIProvider(openai_client=failing_client(), use_responses=True).get_model("gpt-test")
+    model = instrument_model(DelegatingModel(sdk_model))
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with pytest.raises(InternalServerError), openai_agents.run():
+        await Runner.run(Agent(name="assistant", model=model), "Hello")
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
     assert GEN_AI_REQUEST_MODEL not in llm.attributes
+
+
+@pytest.mark.parametrize("use_responses", [False, True])
+async def test_the_model_recorded_is_the_one_sent_whatever_name_the_application_requested(
+    ohmnicall_telemetry, use_responses
+):
+    """The application's provider gives one model object for its own names; the SDK's takes the name's prefix off."""
+    server = FakeOpenAI()
+    client = async_client(server)
+    shared = OpenAIProvider(openai_client=client, use_responses=use_responses).get_model("gpt-test")
+    own_names = instrument_model_provider(OwnModelProvider(shared))
+    prefixed = instrument_model_provider(MultiProvider(openai_client=client, openai_use_responses=use_responses))
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with openai_agents.run():
+        for requested, provider in (("fast", own_names), ("smart", own_names), ("openai/gpt-test", prefixed)):
+            await Runner.run(
+                Agent(name="assistant", model=requested), "Hello", run_config=RunConfig(model_provider=provider)
+            )
+    calls = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert [llm.attributes[GEN_AI_REQUEST_MODEL] for llm in calls] == ["gpt-test"] * 3
+    assert [server.body(index)["model"] for index in range(3)] == ["gpt-test"] * 3
+
+
+async def test_a_model_object_on_the_agent_gives_its_name(ohmnicall_telemetry):
+    model = OpenAIProvider(openai_client=async_client(FakeOpenAI()), use_responses=True).get_model("gpt-test")
+    telemetry.user_turn_context(USER, SESSION, 1)
+    with openai_agents.run():
+        await Runner.run(Agent(name="assistant", model=instrument_model(model)), "Hello")
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert llm.attributes[GEN_AI_REQUEST_MODEL] == "gpt-test"
 
 
 async def test_a_failed_sdk_operation_the_model_gets_back_leaves_the_run_ok(ohmnicall_telemetry):
@@ -316,9 +486,9 @@ def unknown_failure(request: Request) -> Response:
 
 
 FAILURES = {
-    # failure: (the transport's, the exception the application gets, the error type)
-    "unavailable": (server_error, InternalServerError, ErrorType.UNAVAILABLE),
-    "unknown exception": (unknown_failure, UnknownFailure, ErrorType.MODEL),
+    # failure: (the transport's, the exception the application gets, the model call's error type, the agent's and run's)
+    "unavailable": (server_error, InternalServerError, ErrorType.UNAVAILABLE, ErrorType.UNAVAILABLE),
+    "unknown exception": (unknown_failure, UnknownFailure, ErrorType.MODEL, ErrorType.OTHER),
 }
 
 
@@ -327,8 +497,8 @@ FAILURES = {
 @pytest.mark.parametrize("failure", FAILURES)
 async def test_a_failed_call_has_its_error_type_everywhere(ohmnicall_telemetry, failure, use_responses, streamed):
     """The SDK ends the model call's span while the client's exception leaves it, and keeps no text of it without
-    sensitive data: the span takes the exception's type, the agent and the run the model call's."""
-    transport, raised, error_type = FAILURES[failure]
+    sensitive data: each span takes the type of the exception leaving it."""
+    transport, raised, call_error_type, run_error_type = FAILURES[failure]
     client = failing_client(transport)
     provider = instrument_model_provider(OpenAIProvider(openai_client=client, use_responses=use_responses))
     agent = Agent(name="assistant", instructions="Answer briefly.", model="gpt-test")
@@ -343,16 +513,22 @@ async def test_a_failed_call_has_its_error_type_everywhere(ohmnicall_telemetry, 
                 await Runner.run(agent, "Hello", run_config=config)
     spans = ohmnicall_telemetry.span_list()
     failed = {span.name: (span.attributes or {}).get(ERROR_TYPE) for span in spans if not span.status.is_ok}
-    assert failed == dict.fromkeys([SpanName.LLM_CALL, SpanName.AGENT, SpanName.AGENT_RUN], error_type)
+    assert failed == {
+        SpanName.LLM_CALL: call_error_type,
+        SpanName.AGENT: run_error_type,
+        SpanName.AGENT_RUN: run_error_type,
+    }
 
 
 async def test_a_telemetry_failure_on_a_failed_call_never_replaces_the_applications_exception(
     ohmnicall_telemetry, otlp_logs, monkeypatch
 ):
-    def broken() -> None:
+    def broken(error: BaseException, fallback: ErrorType) -> ErrorType:
         raise RuntimeError("telemetry bug")
 
-    monkeypatch.setattr(processor, "raised_type", broken)
+    monkeypatch.setattr(processor, "classify", broken)
     await failing_responses_call("gpt-test")  # raises the client's InternalServerError
     assert any("telemetry failure" in str(record.body) for record in otlp_logs())
     assert ohmnicall_telemetry.check_all_closed()  # each span still ended, described as far as it could be
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert not llm.status.is_ok  # the failed call is still a failure

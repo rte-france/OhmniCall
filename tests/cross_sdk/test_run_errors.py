@@ -4,9 +4,9 @@
 #  file, You can obtain one at http://mozilla.org/MPL/2.0/.
 #  SPDX-License-Identifier: MPL-2.0
 
-"""A run's error, whatever the SDK: only an exception leaving the run fails it, and its error.type comes from the
-application's table (conftest), then the package's classification, else _OTHER. An error the application catches
-inside the run() around it leaves the run as it is."""
+"""A run's status and error, whatever the SDK: those of what leaves the run() around it. An exception fails it, and
+gives its error.type, from the application's table (conftest), then the package's classification, else _OTHER; a
+cancellation interrupts it. An error the application catches inside run() changes neither."""
 
 import asyncio
 import contextlib
@@ -15,15 +15,16 @@ from typing import override
 import openai
 import pytest
 from httpx2 import ConnectError, ReadTimeout, Request, Response, TransportError
+from opentelemetry.trace import StatusCode
 from pydantic_ai.exceptions import AgentRunError
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import ERROR_TYPE, RUN_STATUS, ErrorType, RunStatus, SpanName
+from ohmnicall._core.conventions import ERROR_TYPE, RUN_STATUS, ErrorType, RunStatus, SpanName
 from tests.application_errors import GridDown, Unavailable
+from tests.conftest import run_root
 from tests.cross_sdk.scenarios import APPLICATION_RUNS, RUNNERS
-from tests.fake_openai import FakeOpenAI
+from tests.fake_openai import FailingOpenAI, FakeOpenAI, SlowOpenAI
 
-SLOW_ANSWER_S = 5.0  # the model's answer, much later than the limit
 TIME_LIMIT_S = 0.05
 # LiteLLM's proxy's errors (ProxyException.to_dict): the HTTP status as the code, LiteLLM's exception named in the
 # message only.
@@ -48,26 +49,19 @@ LITELLM_TIMEOUT = {
 }
 
 
-class SlowOpenAI(FakeOpenAI):
-    """The in-memory server, answering after SLOW_ANSWER_S."""
-
-    @override
-    async def __call__(self, request: Request) -> Response:  # type: ignore[override]
-        await asyncio.sleep(SLOW_ANSWER_S)
-        return super().__call__(request)
-
-
-class FailingOpenAI(FakeOpenAI):
-    """The in-memory server, failing every model call with an HTTP status."""
-
-    def __init__(self, status: int, error: dict | None = None) -> None:
-        super().__init__()
-        self.status, self.error = status, error or {"message": "failure", "type": "server_error"}
-
-    @override
-    def __call__(self, request: Request) -> Response:
-        self.requests.append(request)
-        return Response(self.status, json={"error": self.error})
+# A provider's own errors, called without a proxy: the code says what the HTTP status (400) does not.
+OPENAI_CONTEXT_WINDOW = {
+    "message": "This model's maximum context length is 8192 tokens.",
+    "type": "invalid_request_error",
+    "param": "messages",
+    "code": "context_length_exceeded",
+}
+AZURE_CONTENT_FILTER = {
+    "message": "The prompt was filtered",
+    "type": None,
+    "param": "prompt",
+    "code": "content_filter",
+}
 
 
 class UnreachableOpenAI(FakeOpenAI):
@@ -114,7 +108,8 @@ async def test_an_exception_leaving_the_run_fails_it(ohmnicall_telemetry, sdk, e
     assert summary_of(ohmnicall_telemetry) == (RunStatus.ERROR, error_type)
 
 
-# Each failure of a model call, as LiteLLM's proxy answers it (checked against a real proxy), with its error type.
+# Each failure of a model call, as LiteLLM's proxy (checked against a real proxy) or the provider answers it, with its
+# error type.
 MODEL_CALL_FAILURES = pytest.mark.parametrize(
     ("server", "error_type"),
     [
@@ -126,6 +121,11 @@ MODEL_CALL_FAILURES = pytest.mark.parametrize(
         (FailingOpenAI(403), ErrorType.REQUEST_REJECTED),
         (FailingOpenAI(404), ErrorType.REQUEST_REJECTED),
         (FailingOpenAI(422), ErrorType.REQUEST_REJECTED),
+        (FailingOpenAI(402), ErrorType.RATE_LIMITED),
+        (FailingOpenAI(409), ErrorType.REQUEST_REJECTED),
+        (FailingOpenAI(413), ErrorType.REQUEST_REJECTED),
+        (FailingOpenAI(400, OPENAI_CONTEXT_WINDOW), ErrorType.CONTEXT_LENGTH_EXCEEDED),
+        (FailingOpenAI(400, AZURE_CONTENT_FILTER), ErrorType.CONTENT_FILTERED),
         (FailingOpenAI(400, LITELLM_CONTEXT_WINDOW), ErrorType.CONTEXT_LENGTH_EXCEEDED),
         (FailingOpenAI(400, LITELLM_CONTENT_POLICY), ErrorType.CONTENT_FILTERED),
         (FailingOpenAI(422, LITELLM_BUDGET), ErrorType.RATE_LIMITED),
@@ -142,6 +142,11 @@ MODEL_CALL_FAILURES = pytest.mark.parametrize(
         "403",
         "404",
         "422",
+        "402, the provider's credits spent",
+        "409",
+        "413, a request too large",
+        "context window, the provider's code",
+        "content filter, the provider's code",
         "context window through LiteLLM's proxy",
         "content policy through LiteLLM's proxy",
         "budget spent on LiteLLM's proxy",
@@ -178,6 +183,17 @@ async def test_every_span_a_failed_model_call_fails_has_its_error_type(ohmnicall
     assert failed == dict.fromkeys(failed, error_type)
 
 
+@pytest.mark.parametrize("sdk", sorted(RUNNERS))
+async def test_no_span_shows_the_text_of_a_failed_model_calls_error(ohmnicall_telemetry, sdk):
+    """A provider's error may quote the prompt: each failed span shows the exception's class or a fixed message."""
+    quoted = "claire.martin@example.com"
+    refusal = {"message": f"the prompt '{quoted}' was refused", "type": "invalid_request_error", "code": "400"}
+    await fail_a_run(sdk, FailingOpenAI(400, refusal))
+    descriptions = [span.status.description or "" for span in ohmnicall_telemetry.span_list() if not span.status.is_ok]
+    assert descriptions
+    assert not [description for description in descriptions if quoted in description]
+
+
 @pytest.mark.parametrize("first_attempt", ["time limit", "model failure"])
 @pytest.mark.parametrize("sdk", sorted(RUNNERS))
 async def test_an_error_caught_inside_the_run_and_retried_leaves_it_ok(ohmnicall_telemetry, sdk, first_attempt):
@@ -206,21 +222,70 @@ async def test_a_run_cancelled_inside_the_run_then_run_again_leaves_it_ok(ohmnic
 
 
 @pytest.mark.parametrize("sdk", sorted(RUNNERS))
-async def test_a_generic_exception_leaving_the_run_takes_the_precise_error_recorded_inside(ohmnicall_telemetry, sdk):
-    """The application raises its own exception, unclassified and without the model's error in its chain: the run
-    takes the precise type its failed model call recorded."""
+async def test_an_exception_after_an_attempt_cut_short_fails_the_run(ohmnicall_telemetry, sdk):
+    """The application handles its own time limit, then fails for another reason: an error, not an interruption."""
+    with pytest.raises(KeyError):
+        with telemetry.user_turn_context("alice", "session-1", 1), APPLICATION_RUNS[sdk]():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(RUNNERS[sdk](SlowOpenAI()), timeout=TIME_LIMIT_S)
+            raise KeyError("no answer")
+    assert summary_of(ohmnicall_telemetry) == (RunStatus.ERROR, ErrorType.OTHER)
+
+
+@pytest.mark.parametrize(
+    ("names_the_cause", "error_type"),
+    [(True, ErrorType.CONTEXT_LENGTH_EXCEEDED), (False, ErrorType.OTHER)],
+    ids=["raise from the model's error", "raise without it"],
+)
+@pytest.mark.parametrize("sdk", sorted(RUNNERS))
+async def test_the_applications_own_exception_takes_the_type_of_the_error_it_is_raised_from(
+    ohmnicall_telemetry, sdk, names_the_cause, error_type
+):
+    """The run's type is that of the exception its caller gets, never of an error it does not name."""
     with pytest.raises(RuntimeError):
         with telemetry.user_turn_context("alice", "session-1", 1), APPLICATION_RUNS[sdk]():
             try:
                 await RUNNERS[sdk](FailingOpenAI(400, LITELLM_CONTEXT_WINDOW))
-            except Exception:
-                raise RuntimeError("no answer") from None
-    assert summary_of(ohmnicall_telemetry) == (RunStatus.ERROR, ErrorType.CONTEXT_LENGTH_EXCEEDED)
+            except Exception as error:
+                raise RuntimeError("no answer") from (error if names_the_cause else None)
+    assert summary_of(ohmnicall_telemetry) == (RunStatus.ERROR, error_type)
+
+
+@pytest.mark.parametrize("sdk", sorted(RUNNERS))
+async def test_an_error_after_a_handled_one_gives_the_run_its_own_type(ohmnicall_telemetry, sdk):
+    """The model call that failed was run again with success: the later error has nothing to do with it."""
+    with pytest.raises(KeyError):
+        with telemetry.user_turn_context("alice", "session-1", 1), APPLICATION_RUNS[sdk]():
+            with contextlib.suppress(Exception):
+                await RUNNERS[sdk](FailingOpenAI(503))
+            await RUNNERS[sdk](FakeOpenAI())
+            raise KeyError("no answer")
+    assert summary_of(ohmnicall_telemetry) == (RunStatus.ERROR, ErrorType.OTHER)
+
+
+@pytest.mark.parametrize("sdk", sorted(RUNNERS))
+async def test_a_run_cancelled_after_an_error_it_handled_is_interrupted(ohmnicall_telemetry, sdk):
+    """The application catches the failure and waits before its next attempt, when the user stops it."""
+    handled = asyncio.Event()
+
+    async def answer() -> None:
+        with telemetry.user_turn_context("alice", "session-1", 1), APPLICATION_RUNS[sdk]():
+            with contextlib.suppress(Exception):
+                await RUNNERS[sdk](FailingOpenAI(503))
+            handled.set()
+            await asyncio.Event().wait()  # until the task is cancelled
+
+    task = asyncio.create_task(answer())
+    await handled.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert summary_of(ohmnicall_telemetry) == (RunStatus.INTERRUPTED, None)
 
 
 @pytest.mark.parametrize("sdk", sorted(RUNNERS))
 async def test_a_task_cancelled_through_the_run_interrupts_it(ohmnicall_telemetry, sdk):
-    """The user's Stop as an application receives it: the task running the message is cancelled."""
+    """The user's Stop as an application receives it: the task running the message is cancelled. Nothing failed."""
 
     async def answer() -> None:
         with telemetry.user_turn_context("alice", "session-1", 1), APPLICATION_RUNS[sdk]():
@@ -232,3 +297,6 @@ async def test_a_task_cancelled_through_the_run_interrupts_it(ohmnicall_telemetr
     with pytest.raises(asyncio.CancelledError):
         await task
     assert summary_of(ohmnicall_telemetry) == (RunStatus.INTERRUPTED, None)
+    root = run_root(ohmnicall_telemetry.span_list())
+    assert root.attributes[RUN_STATUS] == RunStatus.INTERRUPTED and ERROR_TYPE not in root.attributes
+    assert (root.status.status_code, root.status.description) == (StatusCode.UNSET, None)

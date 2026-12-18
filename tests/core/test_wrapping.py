@@ -8,7 +8,7 @@
 
 from wrapt import wrap_function_wrapper
 
-from ohmnicall.core.util.wrapping import is_instrumented, wrap_instance_method
+from ohmnicall._core.util.wrapping import is_instrumented, wrap_instance_method
 
 
 class Client:

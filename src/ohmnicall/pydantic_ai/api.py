@@ -6,12 +6,10 @@
 
 """The functions the application calls: the capability on each agent, run() around its code."""
 
-from typing import Any
-
 from pydantic_ai.capabilities import AbstractCapability
 
-from ..core.api.runs import Run
-from ..core.state import get_recorder
+from .._core.api.runs import Run
+from .._core.state import get_recorder
 from .capability import TelemetryCapability
 
 
@@ -26,7 +24,7 @@ def run() -> Run:
     return Run(None)
 
 
-def telemetry_capability() -> AbstractCapability[Any]:
+def telemetry_capability() -> AbstractCapability[object]:
     """The package's capability, for an agent's `capabilities`: one per agent, built after setup(). Before setup(),
     and when the telemetry is off, Pydantic AI's base capability, which changes nothing."""
     recorder = get_recorder()

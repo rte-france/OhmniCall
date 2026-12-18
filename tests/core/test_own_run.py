@@ -10,23 +10,28 @@ background_turn_context)."""
 
 import asyncio
 import contextvars
+import copy
+import datetime
 import json
 import logging
+import pickle
+from collections.abc import Iterator
 
 import pytest
 from pydantic import ValidationError
 
 import ohmnicall as telemetry
-from ohmnicall.core.analysis import fingerprint
-from ohmnicall.core.api import messages
-from ohmnicall.core.api.runs import Run
-from ohmnicall.core.conventions import (
+from ohmnicall._core.analysis import fingerprint
+from ohmnicall._core.api import messages
+from ohmnicall._core.api.runs import Run
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
     FIRST_TURN_INDEX,
     GEN_AI_AGENT_NAME,
     GEN_AI_TOOL_CALL_ARGUMENTS,
     GEN_AI_TOOL_CALL_RESULT,
     PLAN_MARKS,
+    PLAN_NUMBER,
     PLAN_PLANS,
     RUN_STATUS,
     RUN_TOOL_CALLS,
@@ -43,7 +48,6 @@ from ohmnicall.core.conventions import (
     RunStatus,
     SpanName,
 )
-from ohmnicall.openai import run as openai_run
 from tests.application_errors import Unavailable
 from tests.conftest import package_recorder, run_root
 
@@ -65,9 +69,103 @@ def get_outage(line: str) -> str:
     raise Unavailable("grid service down")
 
 
+@telemetry.traced_tool
+def count_items(items: object) -> str:
+    return "counted"
+
+
+def circular_list() -> list:
+    items: list = []
+    items.append(items)
+    return items
+
+
+@pytest.mark.parametrize("items", [{1: "one", "two": 2}, circular_list()], ids=["mixed keys", "circular"])
+def test_arguments_that_cannot_be_fingerprinted_still_run_the_tool_and_are_a_telemetry_issue(
+    ohmnicall_telemetry, caplog, items
+):
+    with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, 1), Run("chat"):
+        assert count_items(items) == "counted"
+    assert "tool count_items: arguments that cannot be fingerprinted: no tool.args_hash" in caplog.text
+    (tool,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    assert TOOL_ARGS_HASH not in tool.attributes
+
+
+UNWRITABLE_RESULTS = {"circular": circular_list(), "a date as a key": {datetime.date(2026, 12, 16): 12}}
+
+
+@telemetry.traced_tool
+def unwritable_result(case: str) -> list | dict:
+    return UNWRITABLE_RESULTS[case]
+
+
+@pytest.mark.parametrize("case", UNWRITABLE_RESULTS)
+def test_a_result_that_cannot_be_written_as_content_ends_the_tool_call_and_is_a_telemetry_issue(
+    ohmnicall_telemetry, caplog, monkeypatch, case
+):
+    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", True)
+    with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, 1), Run("chat"):
+        assert unwritable_result(case) is UNWRITABLE_RESULTS[case]
+    assert "tool unwritable_result: arguments or result that cannot be written as content" in caplog.text
+    (tool,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    assert tool.attributes[TOOL_ARGS_HASH]
+
+
+def test_a_traced_tool_can_still_be_copied_and_pickled():
+    """As an application does when it copies an agent with its tools, or sends a tool to another process."""
+    assert copy.deepcopy(get_weather) is get_weather
+    assert pickle.loads(pickle.dumps(get_weather)) is get_weather
+
+
 def test_traced_tool_given_something_else_than_a_function_stops_the_start():
     with pytest.raises(ValidationError):
         telemetry.traced_tool("get_weather")  # pyright: ignore[reportArgumentType]
+
+
+def test_traced_tool_refuses_generator_functions():
+    """A generator function returns at once, before any of its work: its call would be a success in no time."""
+    with pytest.raises(TypeError, match="not a generator"):
+
+        @telemetry.traced_tool
+        def stream_weather():
+            yield "sunny"
+
+    with pytest.raises(TypeError, match="not a generator"):
+
+        @telemetry.traced_tool
+        async def stream_forecast():
+            yield "sunny"
+
+
+class Station:
+    """An application's tools as methods, of each kind."""
+
+    @telemetry.traced_tool
+    def method(self, city: str) -> str:
+        return "sunny"
+
+    @classmethod
+    @telemetry.traced_tool
+    def class_method(cls, city: str) -> str:
+        return "sunny"
+
+    @staticmethod
+    @telemetry.traced_tool
+    def static_method(city: str) -> str:
+        return "sunny"
+
+
+@pytest.mark.parametrize("name", ["method", "class_method", "static_method"])
+def test_a_tool_that_is_a_method_records_the_arguments_of_the_call_only(ohmnicall_telemetry, monkeypatch, name):
+    """The same call on two instances is a repeated call: the object the method belongs to is not an argument."""
+    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", True)
+    with Run("chat"):
+        for station in (Station(), Station()):
+            getattr(station, name)("Lyon")
+    first, second = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    for tool in (first, second):
+        assert tool.attributes[TOOL_ARGS_HASH] == fingerprint.args_hash(name, {"city": "Lyon"})
+        assert json.loads(tool.attributes[GEN_AI_TOOL_CALL_ARGUMENTS]) == {"city": "Lyon"}
 
 
 def by_name(spans, name):
@@ -106,31 +204,21 @@ def test_a_user_turn_carries_its_rank_and_the_user_origin(ohmnicall_telemetry):
         }
 
 
-MESSAGE_CONTEXTS = {
-    Origin.USER: lambda: telemetry.user_turn_context(USER, SESSION, FIRST_TURN_INDEX),
-    Origin.BACKGROUND: lambda: telemetry.background_turn_context(USER, SESSION),
-}
-
-
-@pytest.mark.parametrize("origin", list(MESSAGE_CONTEXTS))
-def test_the_context_is_read_on_the_run_summary(ohmnicall_telemetry, origin):
-    """As the guide shows an application's test, for both contexts: the public interface only."""
-    with MESSAGE_CONTEXTS[origin](), openai_run("chat"):
-        pass
-    (summary,) = ohmnicall_telemetry.summaries()
-    assert summary.attributes is not None
-    conventions = telemetry.conventions
-    assert summary.attributes[conventions.TRACE_ORIGIN] == origin
-    assert summary.attributes[conventions.USER_ID] == ohmnicall_telemetry.user_pseudonym(USER)
-    assert summary.attributes[conventions.SESSION_ID] == ohmnicall_telemetry.session_pseudonym(SESSION)
-
-
 @pytest.mark.usefixtures("ohmnicall_telemetry")
 def test_a_user_turn_ranked_before_the_first_is_kept_and_a_telemetry_issue(caplog):
     before_the_first = FIRST_TURN_INDEX - 1
     with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, before_the_first):
         assert messages.current()[SESSION_TURN_INDEX] == before_the_first
     assert "a user's turn ranked" in caplog.text
+
+
+@pytest.mark.parametrize("context", [telemetry.user_turn_context, telemetry.background_turn_context])
+def test_an_identifier_utf8_cannot_encode_has_a_pseudonym(ohmnicall_telemetry, context):
+    lone_surrogate = json.loads(r'"alice\ud800"')  # as a request's JSON body may hold
+    rank = {"turn_index": FIRST_TURN_INDEX} if context is telemetry.user_turn_context else {}
+    with context(lone_surrogate, lone_surrogate, **rank):
+        assert messages.current()[USER_ID] == ohmnicall_telemetry.user_pseudonym(lone_surrogate)
+        assert messages.current()[SESSION_ID] == ohmnicall_telemetry.session_pseudonym(lone_surrogate)
 
 
 async def test_a_run_with_tools_and_a_plan(ohmnicall_telemetry):
@@ -172,6 +260,27 @@ async def test_a_run_with_tools_and_a_plan(ohmnicall_telemetry):
         ["tool.get_weather"],
         ["tool.get_weather", "tool.get_forecast"],
     ]
+
+
+@pytest.mark.parametrize("steps", [None, 2])
+def test_a_plan_whose_steps_are_not_a_list_is_not_recorded_and_a_telemetry_issue(ohmnicall_telemetry, caplog, steps):
+    with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, 1), Run("chat"):
+        assert telemetry.plan(steps, "chat") is None
+    assert "plan(): the steps are not a list: nothing recorded" in caplog.text
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert not summary.attributes.get(PLAN_PLANS)
+
+
+@pytest.mark.parametrize("step_index", ["2", "step 2", None, True])
+def test_a_step_index_that_is_not_an_int_is_not_recorded_and_a_telemetry_issue(ohmnicall_telemetry, caplog, step_index):
+    with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, 1), Run("chat"):
+        telemetry.plan(["forecast", "answer"], "chat")
+        telemetry.step_done(step_index)
+        telemetry.step_cancelled(step_index)
+    for caller in ("step_done()", "step_cancelled()"):
+        assert f"{caller}: the step index is not an int: nothing recorded" in caplog.text
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert not summary.attributes.get(PLAN_MARKS)
 
 
 @pytest.mark.usefixtures("application_error_classes")
@@ -268,6 +377,98 @@ def test_tool_content_when_content_is_on(ohmnicall_telemetry):
     assert tool.attributes[GEN_AI_TOOL_CALL_RESULT] == "sunny"
 
 
+@telemetry.traced_tool
+def find_substation(name: str) -> str:
+    raise ValueError(f"no substation named {name}")
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["content off", "content on"])
+def test_a_failed_span_shows_the_exception_class_never_its_text(ohmnicall_telemetry, captured):
+    """The text of an exception often holds what the user or the model wrote; content on, it would still reach the
+    traces' backend, which the content never goes to."""
+    recorder = package_recorder()
+    recorder.sinks.capture_message_content = captured
+    try:
+        with pytest.raises(ValueError), Run("chat"):
+            find_substation("Lyon-Est, asked by claire.martin@example.com")
+    finally:
+        recorder.sinks.capture_message_content = False
+    spans = ohmnicall_telemetry.span_list()
+    (tool,) = by_name(spans, SpanName.TOOL_CALL)
+    for span in (tool, run_root(spans)):
+        assert span.status.description == "ValueError"
+
+
+def test_a_failed_tool_call_keeps_its_arguments_when_content_is_on(ohmnicall_telemetry, monkeypatch):
+    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", True)
+    with pytest.raises(ValueError), Run("chat"):
+        find_substation("Lyon-Est")
+    (tool,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    assert json.loads(tool.attributes[GEN_AI_TOOL_CALL_ARGUMENTS]) == {"name": "Lyon-Est"}
+    assert GEN_AI_TOOL_CALL_RESULT not in tool.attributes
+
+
+@telemetry.traced_tool
+def load_by_hour(hours: Iterator[int]) -> Iterator[int]:
+    """A lazy answer: nothing is computed before the application reads it."""
+    return (hour * 100 for hour in hours)
+
+
+@telemetry.traced_tool
+def page_of_lines() -> dict:
+    return {"count": 2, "lines": iter(["L1", "L2"])}
+
+
+@telemetry.traced_tool
+def first_line(lines: Iterator[str]) -> str:
+    return next(lines)
+
+
+@telemetry.traced_tool
+def lines_until_the_connection_drops() -> Iterator[str]:
+    def lines() -> Iterator[str]:
+        yield "L1"
+        raise Unavailable("connection lost")
+
+    return lines()
+
+
+@pytest.fixture(params=[False, True], ids=["content off", "content on"])
+def content_off_and_on(request, monkeypatch) -> None:
+    """Runs the test twice: the content not captured, then captured."""
+    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", request.param)
+
+
+@pytest.mark.usefixtures("ohmnicall_telemetry", "content_off_and_on")
+def test_an_iterator_a_tool_returns_reaches_the_application_unread():
+    with Run("chat"):
+        assert list(load_by_hour(iter([1, 2, 3]))) == [100, 200, 300]
+        assert list(page_of_lines()["lines"]) == ["L1", "L2"]
+
+
+@pytest.mark.usefixtures("ohmnicall_telemetry", "content_off_and_on")
+def test_an_iterator_given_to_a_tool_is_read_by_the_tool_only():
+    lines = iter(["L1", "L2", "L3"])
+    with Run("chat"):
+        assert first_line(lines) == "L1"
+    assert list(lines) == ["L2", "L3"]
+
+
+@pytest.mark.usefixtures("ohmnicall_telemetry", "content_off_and_on")
+def test_an_error_raised_while_the_application_reads_an_iterator_reaches_it():
+    with Run("chat"), pytest.raises(Unavailable, match="connection lost"):
+        list(lines_until_the_connection_drops())
+
+
+def test_an_iterator_is_named_in_the_content(ohmnicall_telemetry, monkeypatch):
+    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", True)
+    with Run("chat"):
+        load_by_hour(iter([1, 2, 3]))
+    (tool,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    assert json.loads(tool.attributes[GEN_AI_TOOL_CALL_ARGUMENTS]) == {"hours": "list_iterator"}
+    assert json.loads(tool.attributes[GEN_AI_TOOL_CALL_RESULT]) == "generator"
+
+
 @pytest.mark.usefixtures("ohmnicall_telemetry")
 async def test_a_message_block_in_a_streamed_answer_closed_from_another_context():
     # The message's `with` block ends in the task that closes the generator: nothing to put back there.
@@ -293,6 +494,75 @@ async def test_a_streamed_answer_closed_from_another_context(ohmnicall_telemetry
     await asyncio.create_task(answer.aclose(), context=contextvars.Context())
     root = run_root(ohmnicall_telemetry.span_list())
     assert root.attributes[RUN_STATUS] == RunStatus.INTERRUPTED
+
+
+async def test_a_run_after_a_streamed_answer_closed_from_another_task_is_a_run_of_its_own(ohmnicall_telemetry):
+    # The closing task cannot put back the context the answer's run was entered in: the ended run is left there.
+    async def stream_answer():
+        with Run("stopped"):
+            for word in ("It", "is", "sunny"):
+                yield word
+
+    answer = stream_answer()
+    assert await answer.__anext__() == "It"
+    await asyncio.create_task(answer.aclose())
+    with Run("next"):
+        get_weather("Lyon")
+    assert [
+        (summary.attributes[GEN_AI_AGENT_NAME], summary.attributes[RUN_TOOL_CALLS])
+        for summary in ohmnicall_telemetry.summaries()
+    ] == [("stopped", 0), ("next", 1)]
+
+
+async def test_a_run_in_a_task_that_outlives_the_run_it_was_started_in_is_a_run_of_its_own(ohmnicall_telemetry):
+    answered = asyncio.Event()
+
+    async def work_later() -> None:
+        await answered.wait()
+        with Run("later"):
+            get_weather("Lyon")
+
+    with Run("chat"):
+        work = asyncio.create_task(work_later())
+    answered.set()
+    await work
+    assert [
+        (summary.attributes[GEN_AI_AGENT_NAME], summary.attributes[RUN_TOOL_CALLS])
+        for summary in ohmnicall_telemetry.summaries()
+    ] == [("chat", 0), ("later", 1)]
+
+
+async def test_work_that_outlives_its_tool_call_is_recorded_in_the_run_never_on_the_call(ohmnicall_telemetry, caplog):
+    returned = asyncio.Event()
+    work: list[asyncio.Task[None]] = []
+
+    async def work_later() -> None:
+        await returned.wait()
+        assert telemetry.plan(["forecast", "answer"], "chat") == 1
+        telemetry.step_done(1)
+        telemetry.tool_failed()
+        get_weather("Lyon")
+
+    @telemetry.traced_tool
+    async def start_work() -> str:
+        work.append(asyncio.create_task(work_later()))
+        return "started"
+
+    with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, 1), Run("chat"):
+        await start_work()
+        returned.set()
+        await work[0]
+    assert [record.getMessage() for record in caplog.records] == [
+        "tool_failed() outside a tool call: nothing recorded"
+    ]  # OpenTelemetry warns of nothing written on a span already ended
+    spans = ohmnicall_telemetry.span_list()
+    started, weather = by_name(spans, SpanName.TOOL_CALL)
+    assert started.attributes[PLAN_NUMBER] == 0  # it ended before the plan
+    assert weather.attributes[PLAN_NUMBER] == 1
+    assert weather.parent.span_id == run_root(spans).context.span_id
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert (summary.attributes[RUN_TOOL_CALLS], summary.attributes[RUN_TOOL_ERRORS]) == (2, 0)
+    assert len(summary.attributes[PLAN_PLANS]) == len(summary.attributes[PLAN_MARKS]) == 1
 
 
 async def test_nothing_is_left_open_once_the_run_ends(ohmnicall_telemetry):

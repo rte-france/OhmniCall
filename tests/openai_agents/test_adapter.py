@@ -4,7 +4,7 @@
 #  file, You can obtain one at http://mozilla.org/MPL/2.0/.
 #  SPDX-License-Identifier: MPL-2.0
 
-"""The openai-agents adapter: its pieces without setup, its destination check, its failures."""
+"""The openai-agents adapter: its pieces without setup, the SDK's default exporter removed, its failures."""
 
 import dataclasses
 import sys
@@ -19,14 +19,12 @@ from agents.tracing.processors import default_processor
 from pydantic import ValidationError
 
 import ohmnicall as telemetry
-from ohmnicall.core.setup.egress import destination_problems
+from ohmnicall._core.dependencies import OPENAI_AGENTS, DependencyStatus, dependency_status
 from ohmnicall.openai_agents import instrument_agents, instrument_mcp_server, instrument_model_provider, with_usage
-from ohmnicall.openai_agents.activation import activate, processor_problems
+from ohmnicall.openai_agents.activation import activate, foreign_trace_processors
 from tests.conftest import package_recorder
 from tests.fake_openai import FakeOpenAI, async_client
 from tests.openai_agents.served import MODEL
-
-ALLOWED = (processor_problems,)
 
 
 @pytest.mark.parametrize("piece", [instrument_model_provider, instrument_mcp_server, instrument_agents])
@@ -53,16 +51,15 @@ def test_the_instrumented_provider_is_the_applications_own_object():
     assert isinstance(own.get_model(MODEL), OpenAIChatCompletionsModel)
 
 
-def test_default_openai_exporter_is_refused(ohmnicall_telemetry):
-    add_trace_processor(default_processor())  # what an SDK would register by default
-    try:
-        problems = destination_problems([], {"alloy"}, ALLOWED)
-    finally:
-        activate(package_recorder())  # the package's processor only, as setup() left it
-    assert any("unexpected openai-agents trace processor" in p for p in problems)
+@pytest.mark.usefixtures("ohmnicall_telemetry")
+def test_activation_removes_the_default_openai_exporter():
+    add_trace_processor(default_processor())  # the SDK's default exporter to OpenAI's platform
+    activate(package_recorder())  # as setup() does
+    assert foreign_trace_processors() == []
 
 
 def test_a_request_shape_failure_is_a_telemetry_issue(otlp_logs):
+    """It never raises: the call goes on."""
     from ohmnicall.openai_agents.model import measure
 
     class Unreadable:
@@ -70,7 +67,8 @@ def test_a_request_shape_failure_is_a_telemetry_issue(otlp_logs):
         def __str__(self) -> str:
             raise TypeError("unknown item")
 
-    assert measure("prompt", [Unreadable()], [], []) is None  # never raises: the call goes on
+    items = [Unreadable()]
+    assert measure("prompt", items, [], []) is None  # pyright: ignore[reportArgumentType]
     (record,) = otlp_logs()
     assert record.severity_text == "ERROR" and "telemetry failure in request shape" in record.body
     assert "TypeError" in record.attributes["exception.type"]
@@ -84,7 +82,8 @@ def test_a_dataclass_item_is_measured_as_its_fields():
         role: str
         content: str
 
-    as_object = measure("prompt", [Message(role="user", content="météo à Lyon")], [], [])
+    items = [Message(role="user", content="météo à Lyon")]
+    as_object = measure("prompt", items, [], [])  # pyright: ignore[reportArgumentType]
     as_dict = measure("prompt", [{"role": "user", "content": "météo à Lyon"}], [], [])
     assert as_object is not None and as_object == as_dict
 
@@ -106,4 +105,8 @@ def test_disabled_nothing_goes_to_openai(ohmnicall_without_setup, monkeypatch):
     monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
     add_trace_processor(default_processor())  # the SDK's default exporter to OpenAI's platform
     telemetry.setup()
-    assert processor_problems() == []  # the SDK's default exporter removed
+    assert foreign_trace_processors() == []  # the SDK's default exporter removed
+
+
+def test_the_installed_sdk_is_usable():
+    assert dependency_status(OPENAI_AGENTS) == DependencyStatus(OPENAI_AGENTS, is_importable=True)

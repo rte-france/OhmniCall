@@ -6,26 +6,29 @@
 
 """MCP workarounds (mcp_compat.py): what they fix, and sentinels telling when to remove them."""
 
+import asyncio
 import inspect
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import pytest
-from agents import Agent, Runner
-from agents.mcp import MCPServerStdio
+from agents import Agent, RunContextWrapper, Runner, UserError
+from agents.mcp import MCPServerStdio, MCPServerStreamableHttp
 from agents.mcp.util import MCPUtil
+from agents.tracing import function_span, trace
 from mcp.shared import jsonrpc_dispatcher
 from mcp.shared.exceptions import MCPError
+from mcp.types import Tool
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.util.types import AttributeValue
 
 import ohmnicall as telemetry
 from ohmnicall import openai_agents
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
     GEN_AI_OPERATION_NAME,
     GEN_AI_TOOL_NAME,
@@ -39,7 +42,7 @@ from ohmnicall.core.conventions import (
     RunStatus,
     SpanName,
 )
-from ohmnicall.core.recording.mcp_compat import MCP_SDK_SCOPE, McpClientSpanProcessor
+from ohmnicall._core.recording.mcp_compat import MCP_SDK_SCOPE, McpClientSpanProcessor
 from ohmnicall.openai_agents import instrument_mcp_server
 from tests.fake_openai import FakeOpenAI, answer_message, tool_call_message
 from tests.openai_agents.served import run_config
@@ -47,7 +50,7 @@ from tests.openai_agents.served import run_config
 GRID_SERVER = str(Path(__file__).parent / "grid_server.py")
 
 
-def _finished(scope: str, names: list[str]) -> dict[str, Mapping[str, Any]]:
+def _finished(scope: str, names: list[str]) -> dict[str, Mapping[str, AttributeValue]]:
     """The attributes of each finished span, by span name."""
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
@@ -139,7 +142,9 @@ async def test_an_mcp_call_over_the_client_time_limit_is_a_timeout(ohmnicall_tel
     """The MCP client raises MCPError -32001; openai-agents turns it into a text for the model before ending the tool
     call's span: the type comes from the exception, not tool_error."""
     await run_mcp_tool("slow")
-    assert failed_tool_call(ohmnicall_telemetry).attributes[ERROR_TYPE] == ErrorType.TIMEOUT
+    call = failed_tool_call(ohmnicall_telemetry)
+    assert call.attributes[ERROR_TYPE] == ErrorType.TIMEOUT
+    assert call.attributes[TOOL_QUALIFIED_NAME] == "tool.grid.slow"  # the SDK names the server of a success only
     (summary,) = ohmnicall_telemetry.summaries()
     assert summary.attributes[RUN_STATUS] == RunStatus.OK  # the model got the error and answered
 
@@ -151,6 +156,44 @@ async def test_an_mcp_call_losing_its_connection_is_unavailable(ohmnicall_teleme
     assert failed_tool_call(ohmnicall_telemetry).attributes[ERROR_TYPE] == ErrorType.UNAVAILABLE
     (summary,) = ohmnicall_telemetry.summaries()
     assert (summary.attributes[RUN_STATUS], summary.attributes[ERROR_TYPE]) == (RunStatus.ERROR, ErrorType.UNAVAILABLE)
+
+
+async def test_an_mcp_call_the_user_stops_keeps_its_server(ohmnicall_telemetry):
+    at_work = asyncio.Event()
+    server = instrument_mcp_server(
+        MCPServerStdio(
+            params={"command": sys.executable, "args": [GRID_SERVER]},
+            name="grid",
+            tool_meta_resolver=lambda context: at_work.set(),  # the application's own, called before each tool call
+        )
+    )
+    async with server:
+        agent = Agent(name="main", instructions="Answer.", mcp_servers=[server])
+        config = run_config(FakeOpenAI(tool_call_message("slow")))
+        telemetry.user_turn_context("alice", "session-1", 1)
+        with openai_agents.run():
+            result = Runner.run_streamed(agent, "What is the load?", run_config=config)
+            await at_work.wait()
+            result.cancel()
+            openai_agents.mark_interrupted(result)
+            async for _ in result.stream_events():
+                pass
+    (call,) = [s for s in ohmnicall_telemetry.span_list() if s.name == SpanName.TOOL_CALL]
+    assert call.status.status_code == StatusCode.UNSET
+    assert call.attributes[TOOL_QUALIFIED_NAME] == "tool.grid.slow"
+    assert ohmnicall_telemetry.deviations() == []
+
+
+async def test_a_server_called_by_its_url_never_shows_its_credentials(ohmnicall_telemetry):
+    """The SDK names a server after its URL when the application gives it no name."""
+    server = instrument_mcp_server(MCPServerStreamableHttp(params={"url": "http://user:secret@grid/mcp?key=secret"}))
+    assert "secret" in server.name
+    telemetry.user_turn_context("alice", "session-1", 1)
+    get_load = Tool(name="get_load", input_schema={})
+    with openai_agents.run(), trace("study"), function_span("get_load"), pytest.raises(UserError):  # not connected
+        await MCPUtil.invoke_mcp_tool(server, get_load, RunContextWrapper(None), "{}")
+    (call,) = [s for s in ohmnicall_telemetry.span_list() if s.name == SpanName.TOOL_CALL]
+    assert "secret" not in str(call.attributes)
 
 
 async def test_the_application_table_types_an_mcp_call_failing_in_the_client(

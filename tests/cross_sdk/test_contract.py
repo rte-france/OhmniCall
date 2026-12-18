@@ -12,8 +12,8 @@ import json
 import pytest
 
 import ohmnicall as telemetry
-from ohmnicall.core.analysis import fingerprint
-from ohmnicall.core.conventions import (
+from ohmnicall._core.analysis import fingerprint
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
     GEN_AI_AGENT_NAME,
     GEN_AI_INPUT_MESSAGES,
@@ -67,10 +67,10 @@ def by_name(spans, name):
     return [s for s in spans if s.name == name]
 
 
-async def play(sdk: str) -> FakeOpenAI:
+async def play(sdk: str, agent_name: str = AGENT) -> FakeOpenAI:
     server = FakeOpenAI(tool_call_message("weather", city="Lyon"))
     with telemetry.user_turn_context(USER, SESSION, 1):
-        await RUNNERS[sdk](server)
+        await RUNNERS[sdk](server, agent_name=agent_name)
     return server
 
 
@@ -168,6 +168,22 @@ async def test_events_carry_no_duration(ohmnicall_telemetry, sdk):
         (EventName.LLM_CALL_SUMMARY, "llm_call.duration_s"),
     ):
         assert all(key not in event.attributes for event in ohmnicall_telemetry.summaries(name)), name
+
+
+@pytest.mark.parametrize("sdk", sorted(RUNNERS))
+async def test_an_accented_agent_name_is_the_same_ascii_name_in_the_telemetry_and_for_the_proxy(
+    ohmnicall_telemetry, sdk
+):
+    """HTTP headers carry ASCII only: an accented name would make every model call fail. The dashboards match the
+    agent of a cost to the agent of the telemetry by name: both get the name without its accents."""
+    server = await play(sdk, agent_name="Rédacteur")
+    assert server.requests
+    assert all(request.headers[PROXY_AGENT_HEADER] == "Redacteur" for request in server.requests)
+    named = [span for span in ohmnicall_telemetry.span_list() if GEN_AI_AGENT_NAME in span.attributes]
+    assert named
+    assert {span.attributes[GEN_AI_AGENT_NAME] for span in named} == {"Redacteur"}
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert summary.attributes[GEN_AI_AGENT_NAME] == "Redacteur"
 
 
 @pytest.mark.parametrize("sdk", sorted(RUNNERS))

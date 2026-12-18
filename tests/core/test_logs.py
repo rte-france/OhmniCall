@@ -14,8 +14,8 @@ from collections.abc import Callable, Iterator
 import pytest
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import EventName
-from ohmnicall.core.logger import LOGGER_NAME, logger
+from ohmnicall._core.conventions import EventName
+from ohmnicall._core.logger import LOGGER_NAME, logger
 
 PLAN_OUTSIDE_A_RUN = "plan() outside a run: nothing recorded"  # a telemetry.issue of the package
 
@@ -41,13 +41,13 @@ def test_only_the_package_and_opentelemetry_logs_leave(ohmnicall_telemetry):
     logging.getLogger("app").warning("application line")
     logging.getLogger("httpx").warning("library line")
     logging.getLogger("opentelemetry.sdk.trace").warning("opentelemetry line")
-    telemetry.plan(3, "planner")
+    telemetry.plan(["answer"], "planner")
     assert bodies(ohmnicall_telemetry) == {PLAN_OUTSIDE_A_RUN, "opentelemetry line"}
 
 
 def test_the_application_reconfiguring_its_logging_keeps_the_package_logs(ohmnicall_telemetry):
     logging.basicConfig(handlers=[logging.NullHandler()], force=True)
-    telemetry.plan(3, "planner")
+    telemetry.plan(["answer"], "planner")
     assert bodies(ohmnicall_telemetry) == {PLAN_OUTSIDE_A_RUN}
 
 
@@ -69,7 +69,7 @@ def test_the_package_issues_leave_whatever_the_application_does_with_logging(
     ohmnicall_telemetry, application_setting: Callable[[], None]
 ):
     application_setting()
-    telemetry.plan(3, "planner")
+    telemetry.plan(["answer"], "planner")
     assert bodies(ohmnicall_telemetry) == {PLAN_OUTSIDE_A_RUN}
 
 
@@ -83,7 +83,7 @@ def test_the_package_information_leaves_with_python_s_default_level(ohmnicall_te
 
 def test_a_package_log_carries_the_trace_it_is_emitted_in(ohmnicall_telemetry):
     with ohmnicall_telemetry.tracer_provider.get_tracer("test").start_as_current_span("request") as span:
-        telemetry.plan(3, "planner")
+        telemetry.plan(["answer"], "planner")
     (record,) = [item.log_record for item in ohmnicall_telemetry.logs.get_finished_logs()]
     assert (record.trace_id, record.span_id) == (span.get_span_context().trace_id, span.get_span_context().span_id)
 
@@ -97,7 +97,7 @@ def test_a_refused_start_is_a_telemetry_issue(ohmnicall_telemetry):
 
 def test_a_package_log_carries_the_time_it_is_emitted_at(ohmnicall_telemetry):
     before = time.time_ns()
-    telemetry.plan(3, "planner")
+    telemetry.plan(["answer"], "planner")
     (record,) = [item.log_record for item in ohmnicall_telemetry.logs.get_finished_logs()]
     assert record.timestamp is not None
     assert before <= record.timestamp <= time.time_ns()

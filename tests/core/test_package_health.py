@@ -6,7 +6,7 @@
 
 """The package's own problems leave as OTLP logs with EventName telemetry.issue (Loki label event_name)."""
 
-from ohmnicall.core.util.guard import telemetry_guard
+from ohmnicall._core.util.guard import telemetry_guard
 
 
 def broken_measure() -> int:

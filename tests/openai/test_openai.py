@@ -19,8 +19,9 @@ from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from pydantic import ValidationError
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
+    FIRST_TURN_INDEX,
     GEN_AI_AGENT_NAME,
     GEN_AI_INPUT_MESSAGES,
     GEN_AI_OUTPUT_MESSAGES,
@@ -38,13 +39,18 @@ from ohmnicall.core.conventions import (
     PROXY_TAGS_HEADER,
     PROXY_USER_HEADER,
     RUN_LLM_CALLS,
+    SESSION_ID,
+    SESSION_TURN_INDEX,
+    TRACE_ORIGIN,
     USER_ID,
+    ErrorType,
     EventName,
+    Origin,
     SpanName,
 )
 from ohmnicall.openai import instrument_client, run
 from tests.conftest import package_recorder, run_root
-from tests.fake_openai import ANSWER, FakeOpenAI
+from tests.fake_openai import ANSWER, FakeOpenAI, tool_call, tool_calls_message
 
 USER, SESSION = "alice", "session-1"
 MESSAGES: list[ChatCompletionMessageParam] = [
@@ -105,6 +111,61 @@ def test_a_chat_call_in_a_run(ohmnicall_telemetry, client):
     assert event.attributes[GEN_AI_AGENT_NAME] == "chat"
 
 
+def test_a_message_reported_as_the_guide_says_follows_the_convention(ohmnicall_telemetry, client):
+    with telemetry.user_turn_context(USER, SESSION, 1), run("chat"):
+        client.chat.completions.create(model="gpt-test", messages=MESSAGES)
+    assert ohmnicall_telemetry.deviations() == []
+
+
+def test_a_message_without_its_context_departs_from_the_convention(ohmnicall_telemetry, client):
+    with run("chat"):
+        client.chat.completions.create(model="gpt-test", messages=MESSAGES)
+    assert "llm_call: missing user.id" in ohmnicall_telemetry.deviations()
+
+
+MESSAGE_CONTEXTS = {
+    Origin.USER: lambda: telemetry.user_turn_context(USER, SESSION, FIRST_TURN_INDEX),
+    Origin.BACKGROUND: lambda: telemetry.background_turn_context(USER, SESSION),
+}
+
+
+@pytest.mark.parametrize("origin", list(MESSAGE_CONTEXTS))
+def test_the_context_is_read_on_the_run_summary(ohmnicall_telemetry, origin):
+    """As the guide shows an application's test, for both contexts: the public interface only."""
+    with MESSAGE_CONTEXTS[origin](), run("chat"):
+        pass
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert summary.attributes is not None
+    conventions = telemetry.conventions
+    assert summary.attributes[conventions.TRACE_ORIGIN] == origin
+    assert summary.attributes[conventions.USER_ID] == ohmnicall_telemetry.user_pseudonym(USER)
+    assert summary.attributes[conventions.SESSION_ID] == ohmnicall_telemetry.session_pseudonym(SESSION)
+
+
+@pytest.mark.parametrize("not_a_rank", [None, "1", 1.5, True])
+def test_a_user_turn_whose_rank_is_not_an_int_is_recorded_without_it(ohmnicall_telemetry, caplog, not_a_rank):
+    with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, not_a_rank), run("chat"):
+        pass
+    (summary,) = ohmnicall_telemetry.summaries()
+    assert summary.attributes is not None
+    assert SESSION_TURN_INDEX not in summary.attributes
+    assert summary.attributes[USER_ID] == ohmnicall_telemetry.user_pseudonym(USER)
+    assert summary.attributes[SESSION_ID] == ohmnicall_telemetry.session_pseudonym(SESSION)
+    assert summary.attributes[TRACE_ORIGIN] == Origin.USER
+    assert "user_turn_context(): the turn index is not an int" in caplog.text
+
+
+def test_messages_and_tools_given_as_generators_are_sent(ohmnicall_telemetry, client, server):
+    # The client takes any iterable: the package reads them, then the client sends them.
+    with run("chat"):
+        client.chat.completions.create(model="gpt-test", messages=iter(MESSAGES), tools=iter(TOOLS))
+    assert server.body()["messages"] == MESSAGES
+    assert server.body()["tools"] == TOOLS
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    for size in (LLM_REQUEST_TOOLS_SIZE, LLM_REQUEST_MESSAGES_SIZE):
+        assert llm.attributes[size] > 0
+
+
 async def test_a_streamed_responses_call(ohmnicall_telemetry, async_client):
     with run("chat"):
         stream = await async_client.responses.create(
@@ -152,6 +213,49 @@ def test_a_stream_left_before_its_end(ohmnicall_telemetry, client):
         gc.collect()
     (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
     assert llm.attributes[GEN_AI_REQUEST_MODEL] == "gpt-test"
+    assert ERROR_TYPE not in llm.attributes  # ended as a call left, not abandoned at the run's end
+
+
+def test_a_stream_released_ends_its_call_at_the_next_operation(ohmnicall_telemetry, client):
+    # Garbage collection may release a stream while the package holds a lock: its finalizer writes nothing itself.
+    with run("chat"):
+        stream = client.chat.completions.create(model="gpt-test", messages=MESSAGES, stream=True)
+        next(iter(stream))
+        del stream
+        gc.collect()
+        assert by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL) == []
+        client.chat.completions.create(model="gpt-test", messages=MESSAGES)
+        calls = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert len(calls) == 2
+    assert all(ERROR_TYPE not in llm.attributes for llm in calls)
+
+
+def test_a_stream_left_at_its_last_event_counts_on_the_run_span_and_in_its_summary(ohmnicall_telemetry, client):
+    def answer() -> str:
+        for event in client.responses.create(model="gpt-test", input="Weather?", stream=True):
+            if event.type == "response.completed":
+                return event.response.output_text
+        return ""
+
+    with run("chat"):
+        assert answer()
+        gc.collect()
+    (summary,) = ohmnicall_telemetry.summaries()
+    for recorded in (run_root(ohmnicall_telemetry.span_list()), summary):
+        assert recorded.attributes[GEN_AI_USAGE_INPUT_TOKENS] == 120
+
+
+def test_a_stream_read_after_its_run_is_ended_once_abandoned(ohmnicall_telemetry, client, caplog):
+    with telemetry.user_turn_context(USER, SESSION, 1), run("chat"):
+        stream = client.chat.completions.create(model="gpt-test", messages=MESSAGES, stream=True)
+    with caplog.at_level(logging.WARNING):
+        assert list(stream)
+    assert caplog.records == []  # OpenTelemetry warns of a span ended twice
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert llm.attributes[ERROR_TYPE] == ErrorType.ABANDONED
+    assert llm.attributes[GEN_AI_REQUEST_MODEL] == "gpt-test"  # its request was known from its start
+    assert llm.attributes[LLM_REQUEST_MESSAGES_SIZE] > 0
+    assert ohmnicall_telemetry.summaries(EventName.LLM_CALL_SUMMARY) == []
 
 
 def test_a_call_outside_any_run_is_not_recorded_and_a_telemetry_issue(ohmnicall_telemetry, client, caplog):
@@ -221,18 +325,57 @@ def test_one_client_instrumented_once(ohmnicall_telemetry, client, server):
     assert len(by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)) == 1
 
 
+@pytest.fixture
+def content_on(ohmnicall_telemetry, monkeypatch) -> None:
+    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", True)
+
+
+@pytest.mark.usefixtures("content_on")
 def test_content_when_content_is_on(ohmnicall_telemetry, client):
-    recorder = package_recorder()
-    recorder.sinks.capture_message_content = True
-    try:
-        with run("chat"):
-            client.chat.completions.create(model="gpt-test", messages=MESSAGES)
-    finally:
-        recorder.sinks.capture_message_content = False
+    with run("chat"):
+        client.chat.completions.create(model="gpt-test", messages=MESSAGES)
     (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
     assert json.loads(llm.attributes[GEN_AI_SYSTEM_INSTRUCTIONS])[0]["content"] == "You are a meteorologist."
     output = json.loads(llm.attributes[GEN_AI_OUTPUT_MESSAGES])
     assert output[0]["parts"][0]["content"] == ANSWER["content"]
+
+
+TOOL_CALLS = tool_calls_message(tool_call("weather", city="Lyon"), tool_call("weather", city="Paris"))
+
+
+@pytest.mark.parametrize("answer", [ANSWER, TOOL_CALLS, {**TOOL_CALLS, "content": "Let me look."}])
+@pytest.mark.usefixtures("content_on")
+def test_a_streamed_answer_has_the_content_of_the_same_answer_not_streamed(ohmnicall_telemetry, client, server, answer):
+    server.answers = [answer, answer]
+    with run("chat"):
+        client.chat.completions.create(model="gpt-test", messages=MESSAGES)
+        list(client.chat.completions.create(model="gpt-test", messages=MESSAGES, stream=True))
+    whole, streamed = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert streamed.attributes[GEN_AI_OUTPUT_MESSAGES] == whole.attributes[GEN_AI_OUTPUT_MESSAGES]
+    (message,) = json.loads(streamed.attributes[GEN_AI_OUTPUT_MESSAGES])
+    assert message["role"] == "assistant" and message["parts"]
+
+
+@pytest.mark.usefixtures("content_on")
+def test_a_stream_left_before_its_end_keeps_the_content_received(ohmnicall_telemetry, client):
+    with run("chat"), client.chat.completions.create(model="gpt-test", messages=MESSAGES, stream=True) as stream:
+        next(iter(stream))
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    assert json.loads(llm.attributes[GEN_AI_OUTPUT_MESSAGES])[0]["parts"][0]["content"] == ANSWER["content"]
+
+
+@pytest.mark.parametrize("deltas", [[{"content": "It is "}, {"content": "12 °C."}], [ANSWER, {"role": "assistant"}]])
+@pytest.mark.usefixtures("content_on")
+def test_a_streamed_answer_is_the_assistants_whatever_role_the_server_gives(
+    ohmnicall_telemetry, client, monkeypatch, deltas
+):
+    # Some servers leave the role out, others repeat it on each chunk.
+    monkeypatch.setattr("tests.fake_openai.streamed_deltas", lambda answer: deltas)
+    with run("chat"):
+        list(client.chat.completions.create(model="gpt-test", messages=MESSAGES, stream=True))
+    (llm,) = by_name(ohmnicall_telemetry.span_list(), SpanName.LLM_CALL)
+    (message,) = json.loads(llm.attributes[GEN_AI_OUTPUT_MESSAGES])
+    assert message == {"role": "assistant", "parts": [{"type": "text", "content": ANSWER["content"]}]}
 
 
 def test_the_client_is_left_as_is_without_setup(ohmnicall_without_setup, server):

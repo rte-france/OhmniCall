@@ -7,12 +7,13 @@
 """An answer the application cannot use, handled without raising (a JSON of the wrong shape, returned as None),
 whatever the SDK: telemetry.run_failed, in the run() around the code, fails the run with its error type."""
 
+import asyncio
 import logging
 
 import pytest
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import ERROR_TYPE, RUN_STATUS, ErrorType, RunStatus, SpanName
+from ohmnicall._core.conventions import ERROR_TYPE, RUN_STATUS, ErrorType, RunStatus, SpanName
 from tests.cross_sdk.scenarios import APPLICATION_RUNS, RUNNERS
 from tests.fake_openai import FakeOpenAI
 
@@ -38,6 +39,25 @@ async def test_a_run_the_application_reports_failed_is_an_error_without_an_excep
         span for span in ohmnicall_telemetry.span_list() if span.name == SpanName.AGENT_RUN and span.parent is None
     ]
     assert root.status.status_code.name == "ERROR"
+
+
+@pytest.mark.parametrize("sdk", sorted(RUNNERS))
+async def test_a_run_reported_failed_then_cancelled_keeps_the_applications_report(ohmnicall_telemetry, sdk):
+    reported = asyncio.Event()
+
+    async def answer() -> None:
+        with telemetry.user_turn_context("alice", "session-1", 1), APPLICATION_RUNS[sdk]():
+            await RUNNERS[sdk](FakeOpenAI())
+            telemetry.run_failed(ErrorType.MODEL_BEHAVIOR)
+            reported.set()
+            await asyncio.Event().wait()  # until the task is cancelled
+
+    task = asyncio.create_task(answer())
+    await reported.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert summary_of(ohmnicall_telemetry) == (RunStatus.ERROR, ErrorType.MODEL_BEHAVIOR)
 
 
 async def test_outside_a_run_nothing_is_recorded_and_it_is_a_telemetry_issue(ohmnicall_telemetry, caplog):

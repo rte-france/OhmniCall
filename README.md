@@ -22,7 +22,7 @@ Shared OpenTelemetry instrumentation for LLM agent applications: traces, metrics
 In the application's directory, with the extra of its SDK (`openai-agents`, `pydantic-ai` or `openai`):
 
 ```bash
-uv add "ohmnicall[openai-agents] @ git+https://github.com/rte-france/OhmniCall.git@v0.1.0"
+uv add "ohmnicall[openai-agents] @ git+https://github.com/rte-france/OhmniCall.git@v0.2.0"
 ```
 
 Python 3.12 or later.

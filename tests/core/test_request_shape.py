@@ -6,9 +6,9 @@
 
 """The request's shape, SDK-neutral core: both OpenAI formats give the same three parts."""
 
-from ohmnicall.core.analysis import request_shape
-from ohmnicall.core.analysis.fingerprint import fingerprint
-from ohmnicall.core.conventions import (
+from ohmnicall._core.analysis import request_shape
+from ohmnicall._core.analysis.fingerprint import fingerprint
+from ohmnicall._core.conventions import (
     LLM_REQUEST_INSTRUCTIONS_HASH,
     LLM_REQUEST_INSTRUCTIONS_SIZE,
     LLM_REQUEST_MESSAGES_SIZE,
@@ -67,8 +67,8 @@ def test_nothing_sent_nothing_measured():
 
 
 def test_what_changed_in_the_prefix():
-    from ohmnicall.core.recording.llm_call import changed
-    from ohmnicall.core.recording.state import Prefix
+    from ohmnicall._core.recording.llm_call import changed
+    from ohmnicall._core.recording.state import Prefix
 
     instructions, other_instructions = fingerprint("Answer."), fingerprint("Answer briefly.")
     tools, other_tools = fingerprint("weather"), fingerprint("weather, news")

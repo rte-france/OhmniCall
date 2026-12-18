@@ -19,18 +19,25 @@ from agents import (
 
 import ohmnicall as telemetry
 from ohmnicall import openai_agents
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
+    AGENT_HANDOFF_FROM,
     AGENT_HANDOFF_INDEX,
     AGENT_HANDOFF_TO,
     ERROR_TYPE,
+    EXCEPTION_TYPE,
     GEN_AI_AGENT_NAME,
+    GEN_AI_USAGE_INPUT_TOKENS,
     GUARDRAIL_NAME,
     GUARDRAIL_TRIGGERED,
+    REQUEST_COMPLEXITY,
     REQUEST_INTENT,
     RUN_HANDOFFS,
+    RUN_LLM_CALLS,
     RUN_STATUS,
     RUN_TOOL_CALLS,
     RUN_TOOL_INDEX,
+    RUN_TURNS,
+    SESSION_TOOL_SEQUENCE,
     SESSION_TURN_INDEX,
     TOOL_ARGS_HASH,
     TOOL_CHAIN,
@@ -83,6 +90,17 @@ def by_name(spans, name):
     return [s for s in spans if s.name == name]
 
 
+TOTALS = {GEN_AI_AGENT_NAME, GEN_AI_USAGE_INPUT_TOKENS, REQUEST_COMPLEXITY, RUN_STATUS}
+
+
+def totals_on_span_and_in_summary(ohmnicall_telemetry) -> tuple[dict, dict]:
+    """What the run's root span and its summary event both give."""
+    root = run_root(ohmnicall_telemetry.span_list()).attributes
+    (summary,) = ohmnicall_telemetry.summaries()
+    shared = set(root) & set(summary.attributes)
+    return {key: root[key] for key in shared}, {key: summary.attributes[key] for key in shared}
+
+
 async def test_a_handoff(ohmnicall_telemetry):
     triage = Agent(name="triage", instructions="Hand over.", handoffs=[expert()])
     result = await run(
@@ -96,13 +114,17 @@ async def test_a_handoff(ohmnicall_telemetry):
     assert result.last_agent.name == "expert"
     spans = ohmnicall_telemetry.span_list()
     (handoff,) = by_name(spans, SpanName.HANDOFF)
-    assert handoff.attributes[AGENT_HANDOFF_TO] == "expert"
+    assert (handoff.attributes[AGENT_HANDOFF_FROM], handoff.attributes[AGENT_HANDOFF_TO]) == ("triage", "expert")
     assert handoff.attributes[AGENT_HANDOFF_INDEX] == 1
     (tool,) = by_name(spans, SpanName.TOOL_CALL)
     assert tool.attributes[GEN_AI_AGENT_NAME] == "expert"
     root = run_root(spans)
     (summary,) = ohmnicall_telemetry.summaries()
-    assert summary.attributes[RUN_HANDOFFS] == 1
+    assert (summary.attributes[RUN_HANDOFFS], summary.attributes[RUN_TURNS]) == (1, 3)
+    assert summary.attributes[RUN_LLM_CALLS] == 3
+    on_span, in_summary = totals_on_span_and_in_summary(ohmnicall_telemetry)
+    assert on_span == in_summary
+    assert TOTALS | {SESSION_TOOL_SEQUENCE} <= set(on_span)
     assert root.attributes[REQUEST_INTENT] == summary.attributes[REQUEST_INTENT] == Intent.WEATHER
 
 
@@ -159,4 +181,7 @@ async def test_a_tripped_guardrail_fails_the_run(ohmnicall_telemetry):
     assert guardrail.attributes[GUARDRAIL_NAME] == "on_topic"
     assert guardrail.attributes[GUARDRAIL_TRIGGERED] is True
     root = run_root(spans)
-    assert root.attributes[RUN_STATUS] == RunStatus.ERROR and ERROR_TYPE in root.attributes
+    assert root.attributes[RUN_STATUS] == RunStatus.ERROR
+    on_span, in_summary = totals_on_span_and_in_summary(ohmnicall_telemetry)
+    assert on_span == in_summary
+    assert TOTALS | {ERROR_TYPE, EXCEPTION_TYPE} <= set(on_span)

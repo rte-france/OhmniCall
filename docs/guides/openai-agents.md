@@ -38,7 +38,7 @@ async def handle(user_id: str, session_id: str, turn_index: int, question: str) 
 - `with_usage(settings)` asks for the token usage of streamed calls behind a proxy (the SDK only asks OpenAI itself). The run configuration's settings apply to every agent. An application whose every agent already sets `include_usage=True` in its own settings adds nothing.
 - Build the `RunConfig` once and pass it to every run.
 - Give each agent a model **name** (`model="gpt-4.1"`, or `RunConfig(model=…)`) and the proxy to the client (`AsyncOpenAI(base_url=<the LiteLLM proxy>, api_key=…)`, with `use_responses=False` on the provider). A `Model` instance on the agent bypasses the run configuration's provider: without [the section below](#the-applications-own-model-class), its requests have no sizes, no fingerprints and no context for the proxy, so no costs per user, session or agent.
-- An agent without a model (no `model=`, no `RunConfig(model=…)`) runs on a default: openai-agents' own (`OPENAI_DEFAULT_MODEL`, else the SDK's) with its providers, whatever an application's provider picks with its own. The package records the first and cannot know the second: `gen_ai.request.model` is then left out. Name the model ([Requirements](getting-started.md#requirements)).
+- An agent without a model (no `model=`, no `RunConfig(model=…)`) runs on a default: openai-agents' own (`OPENAI_DEFAULT_MODEL`, else the SDK's) with its providers, whatever an application's provider picks with its own. The package reads the name on the model object (its `model` attribute, as in the SDK's classes); a model class of the application's own without one leaves `gen_ai.request.model` out. Name the model ([Requirements](getting-started.md#requirements)).
 - `trace_include_sensitive_data=True` lets the package read the question (language, intent) and the tool arguments (fingerprint). What it writes depends on `TELEMETRY_CAPTURE_MESSAGE_CONTENT` alone. With `False`, nothing breaks, but there is no language, intent, content or tool fingerprint.
 
 ## The application's own model class
@@ -64,7 +64,7 @@ from agents.extensions.models.litellm_model import LitellmModel
 
 class AppModels(ModelProvider):
     def get_model(self, model_name: str | None) -> Model:
-        # DEFAULT_MODEL serves an agent without a model: the package does not know it, name the model on each agent.
+        # DEFAULT_MODEL serves an agent without a model: name the model on each agent, for who reads the code.
         return LitellmModel(model=model_name or DEFAULT_MODEL, base_url=PROXY_URL, api_key=PROXY_KEY)
 
 
@@ -110,8 +110,9 @@ def get_weather(city: str) -> str:
 ```
 
 - Each call is a `tool_call` span with the fingerprint of its arguments (`tool.args_hash`: repeated calls show up), from the arguments the SDK hands over.
-- `@telemetry.traced_tool` adds the error type of the exception ([Type errors](getting-started.md#type-errors); else `tool_error`). Put it on every function tool, below `@function_tool`. A tool the application retries itself (whatever retries it, above or below `@traced_tool`) is one call, whose last attempt decides.
+- `@telemetry.traced_tool` adds the error type of the exception ([Type errors](getting-started.md#type-errors); else `tool_error`). Put it on every function tool, below `@function_tool`. A tool the application retries itself (whatever retries it, above or below `@traced_tool`) is one call, whose last attempt decides. An error the tool catches, its own or that of another decorated function it calls, does not fail the call.
 - By default, openai-agents sends a failed tool's error message to the model, and the run goes on: the `tool_call` is an error, the run is not.
+- A tool over its time limit (`function_tool(timeout=...)`) is a failed call, `timeout`, with `timeout_behavior="raise_exception"` only: by default, openai-agents answers the model with a text and does not mark the call failed.
 - A tool that answers its failure as text, without raising, calls `telemetry.tool_failed(...)` ([Type errors](getting-started.md#type-errors)).
 
 ## MCP servers
@@ -135,7 +136,7 @@ async with grid:
 - The tool calls of the server are fingerprinted and named `tool.<server>.<tool>` (`tool.grid.run_loadflow`): give each server a short `name` (`grid`). The package records it lowercase, without Latin accents, with `_` for every other run of characters than letters, digits, `_` and `-`: `PyPowsybl MCP Server` becomes `pypowsybl_mcp_server`. A tool's name gets the same rule, its case kept.
 - A result the server marks `isError` becomes a `tool_call` error (`tool_error`): the SDK alone does not flag it.
 - A call the MCP client fails (the connection lost, its time limit, an MCP error code) gets the type of its exception, the application's table first ([Type errors](getting-started.md#type-errors)): openai-agents turns it into a text for the model, which keeps only `tool_error` otherwise. The package wraps the server's `call_tool`, on that server only.
-- It returns the server it is given, keeps a `custom_data_extractor` the application already set, and can be called twice.
+- It returns the server it is given, keeps a `tool_meta_resolver` and a `custom_data_extractor` the application already set, and can be called twice.
 
 ## Plans
 
@@ -176,9 +177,9 @@ A tool that rewrites the plan calls `telemetry.plan(new_steps, agent_name)` too:
 
 Telemetry is the same with `Runner.run` and `Runner.run_streamed`. A run is stopped before its end by the user (a Stop button, a page left) or by the application's time limit. Two things then matter: the run's status, and its spans.
 
-**The status.** The SDK ends a cancelled run like a finished one: only the application knows why it stopped. In `run()` ([Code around the run](#code-around-the-run)), the exception that leaves it tells; without one, the last `Runner.run` in it decides (a later run that succeeds clears an interruption): `CancelledError` (the task cancelled) or `GeneratorExit` (a generator closed) mark the run `interrupted`, `TimeoutError` fails it with `timeout`. Where no exception tells it (a Stop handled in the loop), the application calls `mark_interrupted(result)` right after `result.cancel()`, with or without `run()`.
+**The status.** The SDK ends a cancelled run like a finished one: only the application knows why it stopped. In `run()` ([Code around the run](#code-around-the-run)), the exception that leaves it tells; without one, the last `Runner.run` in it decides (a later run that succeeds clears an interruption): `CancelledError` (the task cancelled) or `GeneratorExit` (a generator closed) mark the run `interrupted`, `TimeoutError` fails it with `timeout`. Where no exception tells it (a Stop handled in the loop), the application calls `mark_interrupted(result)` right after `result.cancel()`: in its `run()`, even once the stream is read to its end, or from elsewhere (the Stop button's own request) while the SDK is still at work on the run.
 
-**The spans.** After `result.cancel()`, the SDK ends its spans itself, a moment later, in its own task. The application need not read the rest of the stream, which the SDK advises (`async for _ in result.stream_events(): pass`): it only ends them before the application goes on. It must with `cancel(mode="after_turn")`, where the run goes on to the end of its turn. The package cannot do it for the application, it can only report: a span the SDK never ends is ended `abandoned`, in error, when its trace ends.
+**The spans.** After `result.cancel()`, the SDK ends its spans itself, a moment later, in its own task: the tool call in progress is cut short, not in error. The application need not read the rest of the stream, which the SDK advises (`async for _ in result.stream_events(): pass`): it only ends them before the application goes on. It must with `cancel(mode="after_turn")`, where the run goes on to the end of its turn. The package cannot do it for the application, it can only report: a span the SDK never ends is ended `abandoned`, in error, when its trace ends, or when the application stops if the run was cancelled.
 
 A generator that streams the answer, stopped by the user (its task cancelled), its time limit, or its consumer leaving:
 
@@ -201,15 +202,16 @@ async def answer(question: str):
 A Stop handled in the loop, without an exception:
 
 ```python
-from ohmnicall.openai_agents import mark_interrupted
+from ohmnicall.openai_agents import mark_interrupted, run
 
-result = Runner.run_streamed(assistant, question, run_config=run_config)
-async for event in result.stream_events():
-    if user_stopped():
-        result.cancel()
-        mark_interrupted(result)  # run.status = interrupted
-        break
-    ...
+with run():
+    result = Runner.run_streamed(assistant, question, run_config=run_config)
+    async for event in result.stream_events():
+        if user_stopped():
+            result.cancel()
+            mark_interrupted(result)  # run.status = interrupted
+            break
+        ...
 ```
 
 Without streaming, the user's Stop cancels the task awaiting `Runner.run`: there is no stream to read, and the SDK ends its spans itself. In `run()`, the `CancelledError` marks the run `interrupted`.
@@ -220,7 +222,7 @@ An agent used as a tool (`agent.as_tool(...)`) has its own `agent_run` under the
 
 ## Run errors
 
-A run that fails has `run.status=error` and an `error.type` ([Type errors](getting-started.md#type-errors)). openai-agents gives the package its errors as text only, never the exception: the package reads its fixed messages and its exceptions' texts (rules checked on openai-agents 0.24, in `ohmnicall/core/errors/rules.py`):
+A run that fails has `run.status=error` and an `error.type` ([Type errors](getting-started.md#type-errors)). openai-agents' own exceptions (0.24):
 
 | openai-agents | `error.type` |
 |---|---|
@@ -230,9 +232,19 @@ A run that fails has `run.status=error` and an `error.type` ([Type errors](getti
 | `ModelBehaviorError` (a tool the agent does not have) | `model_behavior` |
 | `ModelRefusalError` | `content_filtered` |
 
-openai-agents keeps an error's text out of the trace without `trace_include_sensitive_data=True`: the package types a failed step from the exception the SDK is raising when it ends the step's span (time limits, the refusal, the guardrails), with or without that setting, and without `run()`.
+The type is that of the exception leaving the span, with or without `trace_include_sensitive_data=True`; the errors of the models' clients (OpenAI's, LiteLLM's) and what LiteLLM's proxy says are in [Type errors](getting-started.md#type-errors). The SDK's own text of an error is never exported: it may quote the application's data. A tool's exception that leaves the run is wrapped by the SDK in its `UserError`: `exception.type` is the tool's class on the tool call, `agents.exceptions.UserError` on the agent and the run.
 
-The errors of its models' clients (OpenAI's, LiteLLM's) are typed from the exception: `rate_limited`, `unavailable`, `timeout`, `request_rejected`, and what LiteLLM's proxy says ([Type errors](getting-started.md#type-errors)): `context_length_exceeded`, `content_filtered`, a spent budget, its time limit. The model call, its agent and its run get the same type: the model call's span takes it from the exception the SDK is raising when it ends that span, and the agent and the run take the model call's. The agent's span always fails with its run: where the SDK fails only the agent's turn (a tool the model names but the agent lacks, an input guardrail), the agent takes the turn's error; where the SDK wraps a tool's exception (`failure_error_function=None`), the agent and the run take the tool call's type. A model call the SDK retries (`ModelSettings(retry=…)`) keeps each failed attempt as an `llm_call` in error; the agent and the run fail only when the last attempt fails.
+Only the SDK fails a span:
+
+| What happens | Spans in error | Type |
+|---|---|---|
+| a model call fails | the model call, the agent, the run | the exception's; unclassified: `model_error` on the model call, `_OTHER` on the two others |
+| the SDK retries it (`ModelSettings(retry=…)`) with success | the failed attempt | the exception's |
+| a tool fails, its error given to the model (the default) | the tool call | the exception's with `@traced_tool`, else `tool_error` |
+| a tool fails, its error raised (`failure_error_function=None`) | the tool call, the agent, the run | the exception's; unclassified: `tool_error` on the tool call, `_OTHER` on the two others |
+| a refusal, the turn limit, an output guardrail | the agent, the run | the exception's |
+| the model names a tool the agent lacks | the turn, the run; not the agent | `model_behavior` |
+| an input guardrail trips | the turn, the run; with `Runner.run_streamed`, the agent, the run | `guardrail_triggered` |
 
 The SDK ends a run cut by the application's time limit (`asyncio.wait_for`) like a finished one, and starts a new run at each relaunch: `run()` around that code makes them one run, with the right status ([Code around the run](#code-around-the-run)). A guardrail's span records its name and whether it was triggered.
 
@@ -240,7 +252,7 @@ The SDK ends a run cut by the application's time limit (`asyncio.wait_for`) like
 
 Every `Runner.run` is in `run()`, imported from `ohmnicall.openai_agents`, around the code that changes what the caller gets: a retry or a relaunch for the same message (whatever does it), a time limit, several agents in a row, an error after it; above `@retry` ([Code around the agent](getting-started.md#code-around-the-agent-run)). It has no name: the agents are openai-agents'. A `Runner.run` outside it is not recorded: a `telemetry.issue` warning says where to put `run()`.
 
-The same goes for a message the application runs again: an executor that stops after announcing what it will do, relaunched in the same message with a reminder of the plan. Without `run()`, each `Runner.run` is a run of its own: two summaries for one message, the first `ok` although its answer was dropped, the plan declared in one and its steps marked in the other. Inside `run()`, they are one run: one summary counting every model and tool call, the plan and its steps together, the question classified from the first call. In the trace, `run()` is the root `agent_run`, and each `Runner.run` an `agent_run` under it.
+The same goes for a message the application runs again: an executor that stops after announcing what it will do, relaunched in the same message with a reminder of the plan. With a `run()` around each `Runner.run`, each is a run of its own: two summaries for one message, the first `ok` although its answer was dropped, the plan declared in one and its steps marked in the other. Inside one `run()`, they are one run: one summary counting every model and tool call, the plan and its steps together, the question classified from the first call. In the trace, `run()` is the root `agent_run`, and each `Runner.run` an `agent_run` under it.
 
 ```python
 import asyncio
@@ -259,6 +271,17 @@ async def call_ai(question: str) -> str:
 
 In a generator that streams the answer, `with run():` inside it, around the retry loop.
 
+`run()` alone decides which run the SDK's spans belong to, not the SDK's traces:
+
+| The application | What is recorded |
+|---|---|
+| resumes a run after an approval, `Runner.run(agent, state)`, in the `run()` of another message | a run of its own, with the approved call and the answer |
+| resumes it in the same `run()` | the same run |
+| opens the SDK's `trace(...)` around one or several `run()`, or inside one | one run per `run()` |
+| starts background work in a tool, in its own `run()` ([getting-started.md](getting-started.md#report-each-message)) | a run of its own, in its own trace |
+
+A call that waits for an approval is a `tool_call`, the same call once approved another one, with the same fingerprint: the SDK opens a span for each.
+
 ## Rules
 
 Do:
@@ -272,7 +295,7 @@ Do:
 Don't:
 
 - don't set `OPENAI_AGENTS_DISABLE_TRACING=true` or `RunConfig(tracing_disabled=True)` in an instrumented entry point: the SDK then reports nothing for those runs, and nothing is recorded;
-- don't add trace processors (`add_trace_processor`) or call `set_trace_processors` after `setup()`: the first stops the application at startup (another destination), the second removes the package's processor;
+- don't add trace processors (`add_trace_processor`) or call `set_trace_processors` after `setup()`: the first sends the SDK's spans to that processor's destination, which the package does not check, the second removes the package's processor;
 - don't give an agent a `Model` instance without an instrumented provider, `instrument_agents` or `instrument_model(...)` ([above](#the-applications-own-model-class)): its calls are not measured;
 - don't set `trace_include_sensitive_data=False` unless the application must: language, intent, content and tool fingerprints are lost.
 

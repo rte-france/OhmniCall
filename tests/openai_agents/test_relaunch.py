@@ -10,11 +10,13 @@ reminder of the plan. Inside run(), both SDK runs are one run: one summary, the 
 from agents import Agent, Runner, function_tool
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     GEN_AI_AGENT_NAME,
     REQUEST_LANGUAGE,
     RUN_LLM_CALLS,
     RUN_STATUS,
+    SESSION_ID,
+    SESSION_TURN_INDEX,
     TRACE_PROVENANCE,
     SpanName,
 )
@@ -47,19 +49,20 @@ async def answer_with_one_relaunch(*answers: dict):
     return second.final_output
 
 
-async def test_a_relaunch_in_a_run_of_its_own_is_a_telemetry_issue(ohmnicall_telemetry, otlp_logs):
-    """Each attempt in its own run(), instead of one run() around both: two runs for one message."""
+async def test_a_relaunch_in_a_run_of_its_own_has_its_own_summary_for_the_same_message(ohmnicall_telemetry, otlp_logs):
+    """Each attempt in its own run(), instead of one run() around both: the session and the rank they share tell it."""
     agent = Agent(name="executor", instructions="Carry out the plan.")
     config = run_config(FakeOpenAI(answer_message("I will load the network."), answer_message("Done.")))
     telemetry.user_turn_context(USER, SESSION, 1)
-    with run():
-        await Runner.run(agent, QUESTION, run_config=config)
+    for question in (QUESTION, REMINDER):
+        with run():
+            await Runner.run(agent, question, run_config=config)
+    messages = [
+        (summary.attributes[SESSION_ID], summary.attributes[SESSION_TURN_INDEX])
+        for summary in ohmnicall_telemetry.summaries()
+    ]
+    assert messages == [(ohmnicall_telemetry.session_pseudonym(SESSION), 1)] * 2
     assert not otlp_logs()
-    with run():
-        await Runner.run(agent, REMINDER, run_config=config)  # the same message, run again outside the first run()
-    (issue,) = otlp_logs()
-    assert "second run for the same message" in str(issue.body)
-    assert len(ohmnicall_telemetry.summaries()) == 2  # recorded as they happened
 
 
 async def test_each_message_has_its_own_run(ohmnicall_telemetry, otlp_logs):

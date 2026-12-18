@@ -15,7 +15,7 @@ import logging
 import pytest
 
 import ohmnicall as telemetry
-from ohmnicall.core.conventions import (
+from ohmnicall._core.conventions import (
     ERROR_TYPE,
     GEN_AI_AGENT_NAME,
     RUN_LLM_CALLS,

@@ -14,8 +14,8 @@ from pydantic import BaseModel
 
 import ohmnicall as telemetry
 from ohmnicall import openai_agents
-from ohmnicall.core.analysis.fingerprint import plan_hash
-from ohmnicall.core.conventions import (
+from ohmnicall._core.analysis.fingerprint import plan_hash
+from ohmnicall._core.conventions import (
     GEN_AI_TOOL_NAME,
     PLAN_ANOMALIES,
     PLAN_COUNT,
@@ -320,6 +320,16 @@ async def test_steps_marked_without_a_plan(ohmnicall_telemetry):
     assert on_span == in_summary
     assert PLAN_PLANS not in on_span and PLAN_TRAILING_TOOLS not in on_span
     assert [(m["plan"], m["step"], m["tools"]) for m in on_span[PLAN_MARKS]] == [(0, 1, []), (0, 2, [])]
+
+
+async def test_the_work_of_steps_marked_without_a_plan(ohmnicall_telemetry):
+    await study(None, working(), mark(1), working(), working(fail=True), mark(2))
+    on_span, _ = plan_of(ohmnicall_telemetry)
+    work_tool = "tool.work"
+    assert [(m["tools"], m["errors"]) for m in on_span[PLAN_MARKS]] == [
+        ([work_tool], []),
+        ([work_tool, work_tool], [work_tool]),
+    ]
 
 
 async def test_the_work_and_time_of_each_step(ohmnicall_telemetry):
