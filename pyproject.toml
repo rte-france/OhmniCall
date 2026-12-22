@@ -6,7 +6,7 @@
 
 [project]
 name = "ohmnicall"
-version = "0.2.1"
+version = "0.2.2"
 description = "Shared OpenTelemetry instrumentation for LLM agent applications: traces, metrics and logs following one convention"
 readme = "README.md"
 license = "MPL-2.0"
