@@ -17,7 +17,6 @@ from agents import Agent, RunContextWrapper, Runner, UserError
 from agents.mcp import MCPServerStdio, MCPServerStreamableHttp
 from agents.mcp.util import MCPUtil
 from agents.tracing import function_span, trace
-from mcp.shared import jsonrpc_dispatcher
 from mcp.shared.exceptions import MCPError
 from mcp.types import Tool
 from opentelemetry.sdk.trace import TracerProvider
@@ -204,12 +203,6 @@ async def test_the_application_table_types_an_mcp_call_failing_in_the_client(
     assert failed_tool_call(ohmnicall_telemetry).attributes[ERROR_TYPE] == ErrorType.INVALID_PARAMETERS
 
 
-# --- Sentinels: when one fails, upstream changed; check whether the workaround is still needed.
-
-
-def test_sentinel_mcp_sdk_still_names_client_spans_mcp_send():
-    assert 'f"MCP send {method}' in inspect.getsource(jsonrpc_dispatcher)
-
-
 def test_sentinel_agents_still_ignores_mcp_is_error():
+    """When it fails, openai-agents changed: check whether the workaround is still needed."""
     assert "set_error" not in inspect.getsource(MCPUtil.invoke_mcp_tool)

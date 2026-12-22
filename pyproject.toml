@@ -64,6 +64,8 @@ dev = [
     # An application's FastAPI app and the fastapi extra, for instrument_fastapi() (its test client comes with httpx).
     "fastapi>=0.115",
     "opentelemetry-instrumentation-fastapi>=0.67b1,<0.68",
+    # Pydantic AI's MCP client, whose own spans the package disables. 4.2: they are marked as tool calls.
+    "fastmcp-slim[client]>=4.2,<5",
     # The MCP SDK's HTTP client, whose transport errors the package classifies (the OpenAI client's, httpx2, comes
     # with the openai extra).
     "httpx>=0.28",

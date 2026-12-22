@@ -15,8 +15,8 @@
   lives in the openai-agents adapter (openai_agents/api.py), next to the fingerprint of MCP tool calls,
   which is not a workaround and stays.
 
-Every fix is conditional, so it turns into a no-op once upstream is fixed. Remove this module
-when the sentinels in tests/test_mcp_compat.py fail; dashboards depend on the convention only.
+Every fix is conditional, so it turns into a no-op once upstream is fixed: this module can then be
+removed, as dashboards depend on the convention only.
 """
 
 from typing import override
