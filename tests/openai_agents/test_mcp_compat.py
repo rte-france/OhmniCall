@@ -203,8 +203,6 @@ async def test_the_application_table_types_an_mcp_call_failing_in_the_client(
     assert failed_tool_call(ohmnicall_telemetry).attributes[ERROR_TYPE] == ErrorType.INVALID_PARAMETERS
 
 
-# --- Sentinel: when it fails, upstream changed; check whether the workaround is still needed.
-
-
 def test_sentinel_agents_still_ignores_mcp_is_error():
+    """When it fails, openai-agents changed: check whether the workaround is still needed."""
     assert "set_error" not in inspect.getsource(MCPUtil.invoke_mcp_tool)
