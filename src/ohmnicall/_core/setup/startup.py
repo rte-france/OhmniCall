@@ -38,6 +38,7 @@ from ..state import Started, get_global_state
 from .config import DISABLE_HINT, TelemetryConfig, TelemetryConfigurationError, sdk_disabled
 from .egress import TelemetryDestinationError, check_destinations, host_of
 from .fastapi_instrumentation import disable_fastapi_auto_instrumentation
+from .fastmcp_instrumentation import disable_fastmcp_spans
 
 # The Python loggers sent over OTLP: OpenTelemetry's, never the application's. The package's own logs go through
 # OpenTelemetry's Logs API (_core/logger.py), whatever the application does with Python's logging.
@@ -152,6 +153,7 @@ def setup(
 
     for problem in application_name_problems(tracer_provider.resource.attributes):
         logger.issue("%s", problem)
+    disable_fastmcp_spans()
     tracer_provider.add_span_processor(McpClientSpanProcessor())
     tracer_provider.add_span_processor(ContentMarkerSpanProcessor(config.capture_message_content))
     recorder = Recorder(

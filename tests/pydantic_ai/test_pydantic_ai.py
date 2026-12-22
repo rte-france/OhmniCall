@@ -15,8 +15,9 @@ from typing import override
 
 import pytest
 from httpx2 import AsyncClient, MockTransport
+from mcp.server import MCPServer
 from openai import AsyncOpenAI
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import SpanKind, StatusCode
 from pydantic_ai import (
     Agent,
     ApprovalRequired,
@@ -30,6 +31,7 @@ from pydantic_ai import (
     ToolFailed,
 )
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -41,6 +43,7 @@ from ohmnicall._core.conventions import (
     ERROR_TYPE,
     GEN_AI_AGENT_NAME,
     GEN_AI_INPUT_MESSAGES,
+    GEN_AI_OPERATION_NAME,
     GEN_AI_REQUEST_MODEL,
     GEN_AI_SYSTEM_INSTRUCTIONS,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
@@ -66,6 +69,7 @@ from ohmnicall._core.conventions import (
     USER_ID,
     ErrorType,
     EventName,
+    Operation,
     Role,
     RunStatus,
     SpanName,
@@ -166,6 +170,28 @@ async def test_a_run_with_a_tool_call(ohmnicall_telemetry):
     assert summary.attributes[GEN_AI_USAGE_INPUT_TOKENS] == 240
     assert len(ohmnicall_telemetry.summaries(EventName.LLM_CALL_SUMMARY)) == 2
     assert len(ohmnicall_telemetry.summaries(EventName.TOOL_CALL_SUMMARY)) == 1
+
+
+async def test_an_mcp_tool_call_is_counted_once(ohmnicall_telemetry):
+    """Pydantic AI calls MCP tools with FastMCP's client, whose own spans setup() disables."""
+    grid = MCPServer("grid")
+
+    @grid.tool()
+    def run_loadflow() -> str:
+        """Run a load flow."""
+        return "converged"
+
+    server = FakeOpenAI(tool_call_message("run_loadflow"))
+    agent = Agent(openai_model(server), toolsets=[MCPToolset(grid)], capabilities=[telemetry_capability()])
+    with run():
+        await agent.run(QUESTION)
+
+    # Without the spans of the MCP server, which this test runs in the same process.
+    spans = [span for span in ohmnicall_telemetry.span_list() if span.kind is not SpanKind.SERVER]
+    (tool,) = [span for span in spans if span.attributes.get(GEN_AI_OPERATION_NAME) == Operation.EXECUTE_TOOL]
+    assert tool.name == SpanName.TOOL_CALL
+    (mcp_request,) = by_name(spans, "tools/call run_loadflow")  # the MCP SDK's client span
+    assert mcp_request.parent.span_id == tool.context.span_id
 
 
 async def test_a_streamed_run(ohmnicall_telemetry):

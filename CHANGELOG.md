@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A Pydantic AI MCP tool call is counted once.** Since FastMCP 4.2, Pydantic AI's MCP client marks spans of its
+  own as tool calls, beside the package's: `setup()` disables them (FastMCP's `telemetry_mode` setting), unless the
+  application chose a mode, with `FASTMCP_TELEMETRY_MODE` for example.
+
 ## [0.2.1] - 2026-12-18
 
 ### Changed

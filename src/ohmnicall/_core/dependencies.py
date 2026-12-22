@@ -44,6 +44,9 @@ OPENAI = Dependency("openai")
 # of its own that can be installed without the SDK.
 MCP_SDK = Dependency("mcp")
 MCP_TYPES = Dependency("mcp_types")
+# FastMCP (the module of the fastmcp and fastmcp-slim distributions), Pydantic AI's MCP client: its own spans are
+# disabled.
+FASTMCP = Dependency("fastmcp")
 # FastAPI, and the OpenTelemetry instrumentation of its apps the package's fastapi extra installs.
 FASTAPI = Dependency("fastapi")
 FASTAPI_INSTRUMENTATION = Dependency("opentelemetry.instrumentation.fastapi")
