@@ -36,6 +36,7 @@ from pydantic_ai import (
     RunContext,
     SkipToolExecution,
     ToolDefinition,
+    ToolReturn,
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -290,8 +291,15 @@ class TelemetryCapability(AbstractCapability[object]):
             raise
         finally:
             with telemetry_guard("Pydantic AI content"):
-                end.content = content.tool_call(content.json_text(arguments), result)
+                end.content = content.tool_call(content.json_text(arguments), _read_by_the_model(result))
             recorder.end_span(tool_call, end)
+
+
+def _read_by_the_model(result: object) -> object:
+    """What the model reads of a tool's result: a ToolReturn's metadata are for the application only."""
+    if not isinstance(result, ToolReturn):
+        return result
+    return result.return_value if result.content is None else [result.return_value, result.content]
 
 
 def _with_instructions(instructions: str | None, chat: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:

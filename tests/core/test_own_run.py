@@ -41,6 +41,7 @@ from ohmnicall._core.conventions import (
     SESSION_TURN_INDEX,
     TOOL_ARGS_HASH,
     TOOL_CHAIN,
+    TOOL_RESULT_SIZE,
     TRACE_ORIGIN,
     USER_ID,
     EventName,
@@ -100,15 +101,15 @@ def unwritable_result(case: str) -> list | dict:
 
 
 @pytest.mark.parametrize("case", UNWRITABLE_RESULTS)
-def test_a_result_that_cannot_be_written_as_content_ends_the_tool_call_and_is_a_telemetry_issue(
-    ohmnicall_telemetry, caplog, monkeypatch, case
+def test_a_result_that_cannot_be_written_as_json_ends_the_tool_call_and_is_a_telemetry_issue(
+    ohmnicall_telemetry, caplog, case
 ):
-    monkeypatch.setattr(package_recorder().sinks, "capture_message_content", True)
     with caplog.at_level(logging.WARNING), telemetry.user_turn_context(USER, SESSION, 1), Run("chat"):
         assert unwritable_result(case) is UNWRITABLE_RESULTS[case]
-    assert "tool unwritable_result: arguments or result that cannot be written as content" in caplog.text
+    assert "the arguments and result of the tool unwritable_result, written as JSON" in caplog.text
     (tool,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
     assert tool.attributes[TOOL_ARGS_HASH]
+    assert TOOL_RESULT_SIZE not in tool.attributes
 
 
 def test_a_traced_tool_can_still_be_copied_and_pickled():

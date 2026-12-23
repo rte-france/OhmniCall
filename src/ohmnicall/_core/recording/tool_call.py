@@ -4,7 +4,7 @@
 #  file, You can obtain one at http://mozilla.org/MPL/2.0/.
 #  SPDX-License-Identifier: MPL-2.0
 
-"""The tool_call span: at its end, its qualified name, fingerprint and plan, the run's tool path, and
+"""The tool_call span: at its end, its qualified name, fingerprint, result's size and plan, the run's tool path, and
 its event."""
 
 from typing import override
@@ -14,6 +14,7 @@ from opentelemetry.util.types import AttributeValue
 from ..conventions import (
     GEN_AI_AGENT_NAME,
     GEN_AI_OPERATION_NAME,
+    GEN_AI_TOOL_CALL_RESULT,
     GEN_AI_TOOL_NAME,
     GEN_AI_TOOL_TYPE,
     MCP_METHOD_NAME,
@@ -21,6 +22,7 @@ from ..conventions import (
     TOOL_ARGS_HASH,
     TOOL_MCP_SERVER,
     TOOL_QUALIFIED_NAME,
+    TOOL_RESULT_SIZE,
     ErrorType,
     McpMethod,
     Operation,
@@ -53,12 +55,16 @@ class ToolCall(SpanHandler):
     def describe(self, end: SpanEnd, span: OpenSpan) -> None:
         span.mcp_server = normalize_name(end.mcp_server)
         span.args_hash = span.args_hash or end.args_hash
+        result = end.content.get(GEN_AI_TOOL_CALL_RESULT)
+        if result is not None:
+            span.result_size = len(result)
         if self.sinks.capture_message_content:
             span.otel.set_attributes(end.content)
         span.otel.set_attributes(
             clean(
                 {
                     TOOL_ARGS_HASH: span.args_hash,
+                    TOOL_RESULT_SIZE: span.result_size,
                     TOOL_QUALIFIED_NAME: span.qualified_tool_name,
                     TOOL_MCP_SERVER: span.mcp_server,
                     MCP_METHOD_NAME: McpMethod.TOOLS_CALL if span.mcp_server else None,

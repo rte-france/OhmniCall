@@ -46,6 +46,7 @@ from ohmnicall._core.conventions import (
     TOOL_ARGS_HASH,
     TOOL_CHAIN,
     TOOL_QUALIFIED_NAME,
+    TOOL_RESULT_SIZE,
     TRACE_ORIGIN,
     TRACE_PROVENANCE,
     USER_ID,
@@ -57,7 +58,7 @@ from ohmnicall._core.conventions import (
     SpanName,
 )
 from tests.conftest import package_recorder, run_root
-from tests.cross_sdk.scenarios import AGENT, APPLICATION_RUNS, INSTRUCTIONS, QUESTION, RUNNERS
+from tests.cross_sdk.scenarios import AGENT, APPLICATION_RUNS, INSTRUCTIONS, QUESTION, RUNNERS, weather_now
 from tests.fake_openai import FakeOpenAI, tool_call_message
 
 USER, SESSION = "alice", "session-1"
@@ -137,6 +138,8 @@ async def test_tool_calls(ohmnicall_telemetry, sdk):
     assert tool.attributes[TOOL_ARGS_HASH] == fingerprint.args_hash("weather", {"city": "Lyon"})
     (event,) = ohmnicall_telemetry.summaries(EventName.TOOL_CALL_SUMMARY)
     assert list(event.attributes[TOOL_CHAIN]) == ["tool.weather"]
+    for recorded in (tool, event):  # measured with the content off
+        assert recorded.attributes[TOOL_RESULT_SIZE] == len(weather_now("Lyon"))
     assert ERROR_TYPE not in event.attributes
 
 
