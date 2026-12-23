@@ -126,6 +126,7 @@ A call cut short ends after its run: openai-agents when the user stops the answe
 | `tool.qualified_name` | yes | the [normalized name](#names) | `tool.pypowsybl.Network_getInfo` |
 | `gen_ai.agent.name` | yes | the calling agent | `executor` |
 | `tool.args_hash` | yes, except an agent used as a tool | fingerprint of the tool and its arguments: the same for a repeated call | |
+| `tool.result.size` | if the SDK gives the result | characters of the result, as the model reads it ([how to read it](#size-of-a-tools-result)) | `2048` |
 | `tool.mcp_server` | MCP tool of openai-agents | the normalized name of its server | `pypowsybl` |
 | `mcp.method.name` | MCP tool of openai-agents | `tools/call` | |
 | `plan.number` | yes | the plan in progress, 0 if none | `1` |
@@ -133,6 +134,14 @@ A call cut short ends after its run: openai-agents when the user stops the answe
 | `plan.steps`, `plan.hash` | if the call reports a plan | its number of steps, its fingerprint | `5` |
 
 A tool call cut short when the user stops the answer may end after its run too. It has its attributes and no error; it is then not counted in the run, and has no event.
+
+#### Size of a tool's result
+
+A provider gives the tokens of a model call as one total, never those of one tool's result in it. `tool.result.size` compares the tools instead: the longer a tool's results, the more the model reads.
+
+- It is not a number of tokens: for the same size, figures take more tokens than a text, about twice as many. An image or a file in base64 is very long: handed to the model as an image or a file, it takes far fewer tokens than its size suggests; left in the result's text, it takes a great many.
+- Each call has its own, parallel calls of the same tool included. It is counted once, though the model reads the result again at each later call of the run.
+- It is measured with the content off too: only the number leaves the application.
 
 ### The other spans
 
@@ -268,6 +277,7 @@ One log per run, model call and tool call, **never sampled**: the source of exac
 | `run.spans`, `run.llm_calls`, `run.tool_calls`, `run.tool_errors`, `run.turns`, `run.handoffs`, `run.mcp_list_tools` | `agent_run.summary` | counts, sub-agents included |
 | `run.llm_call_index` | `llm_call.summary` | the call's rank in the run |
 | `run.tool_index` | `tool_call.summary` | the call's rank in the run |
+| `tool.duration_s` | `tool_call.summary` | seconds, as on the `tool_call` span: to compare durations per user or session, which no metric has as a label |
 | `tool.chain` | `tool_call.summary` | the run's last 10 tools, this one included (`string[]`) |
 
 The application's own logs are never sent.

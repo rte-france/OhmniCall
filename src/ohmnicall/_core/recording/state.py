@@ -89,6 +89,7 @@ class OpenSpan:
     exception_type: str | None = None  # a failed span, once ended: its exception's class, copied to its event
     mcp_server: str | None = None  # a tool call, once ended: its MCP server's normalized name, copied to its event
     args_hash: Fingerprint | None = None  # a tool call: its fingerprint, copied to its event
+    result_size: int | None = None  # a tool call, once ended: its result's characters, copied to its event
     plan_number: int | None = None  # a tool call: its plan (0: none), copied to the tool call event
     step_index: int | None = None  # a tool call that marks a step: the step, idem
     step_mark_status: StepMarkStatus | None = None  # a tool call that marks a step: done or cancelled, idem

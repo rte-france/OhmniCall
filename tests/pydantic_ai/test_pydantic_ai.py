@@ -29,6 +29,7 @@ from pydantic_ai import (
     SkipToolExecution,
     ToolDefinition,
     ToolFailed,
+    ToolReturn,
 )
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.mcp import MCPToolset
@@ -66,6 +67,7 @@ from ohmnicall._core.conventions import (
     RUN_TOOL_ERRORS,
     SESSION_TOOL_SEQUENCE,
     TOOL_ARGS_HASH,
+    TOOL_RESULT_SIZE,
     USER_ID,
     ErrorType,
     EventName,
@@ -529,6 +531,20 @@ async def test_the_proxy_context_in_the_headers(ohmnicall_telemetry):
     assert headers[PROXY_AGENT_HEADER] == "meteo"
     assert headers[PROXY_TAGS_HEADER] == "origin:background"
     assert "metadata" not in json.loads(server.requests[0].content)
+
+
+async def test_a_tool_s_result_is_measured_without_the_metadata_the_model_does_not_read(ohmnicall_telemetry):
+    agent = build_agent(FakeOpenAI(tool_call_message("forecast")))
+
+    @agent.tool_plain
+    def forecast() -> ToolReturn[str]:
+        """The forecast."""
+        return ToolReturn("Sunny until Friday.", metadata={"hourly": list(range(1_000))})
+
+    with run():
+        await agent.run(QUESTION)
+    (tool,) = by_name(ohmnicall_telemetry.span_list(), SpanName.TOOL_CALL)
+    assert tool.attributes[TOOL_RESULT_SIZE] == len("Sunny until Friday.")
 
 
 async def test_content_when_content_is_on(ohmnicall_telemetry):

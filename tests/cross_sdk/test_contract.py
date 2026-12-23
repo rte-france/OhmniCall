@@ -45,7 +45,9 @@ from ohmnicall._core.conventions import (
     SESSION_TURN_INDEX,
     TOOL_ARGS_HASH,
     TOOL_CHAIN,
+    TOOL_DURATION_S,
     TOOL_QUALIFIED_NAME,
+    TOOL_RESULT_SIZE,
     TRACE_ORIGIN,
     TRACE_PROVENANCE,
     USER_ID,
@@ -57,7 +59,7 @@ from ohmnicall._core.conventions import (
     SpanName,
 )
 from tests.conftest import package_recorder, run_root
-from tests.cross_sdk.scenarios import AGENT, APPLICATION_RUNS, INSTRUCTIONS, QUESTION, RUNNERS
+from tests.cross_sdk.scenarios import AGENT, APPLICATION_RUNS, INSTRUCTIONS, QUESTION, RUNNERS, weather_now
 from tests.fake_openai import FakeOpenAI, tool_call_message
 
 USER, SESSION = "alice", "session-1"
@@ -137,6 +139,10 @@ async def test_tool_calls(ohmnicall_telemetry, sdk):
     assert tool.attributes[TOOL_ARGS_HASH] == fingerprint.args_hash("weather", {"city": "Lyon"})
     (event,) = ohmnicall_telemetry.summaries(EventName.TOOL_CALL_SUMMARY)
     assert list(event.attributes[TOOL_CHAIN]) == ["tool.weather"]
+    for recorded in (tool, event):  # measured with the content off
+        assert recorded.attributes[TOOL_RESULT_SIZE] == len(weather_now("Lyon"))
+    assert event.attributes[TOOL_DURATION_S] == pytest.approx((tool.end_time - tool.start_time) / 1e9, abs=1e-6)
+    assert TOOL_DURATION_S not in tool.attributes  # the span has its own
     assert ERROR_TYPE not in event.attributes
 
 
@@ -159,12 +165,11 @@ async def test_the_run_summary(ohmnicall_telemetry, sdk):
 
 
 @pytest.mark.parametrize("sdk", sorted(RUNNERS))
-async def test_events_carry_no_duration(ohmnicall_telemetry, sdk):
-    """Durations come from the spans and the span metrics, never again from the events."""
+async def test_the_runs_and_model_calls_events_carry_no_duration(ohmnicall_telemetry, sdk):
+    """Theirs come from the spans and the metrics; a tool call's event has its own, to be read per user or session."""
     await play(sdk)
     for name, key in (
         (EventName.AGENT_RUN_SUMMARY, "run.duration_s"),
-        (EventName.TOOL_CALL_SUMMARY, "tool.duration_s"),
         (EventName.LLM_CALL_SUMMARY, "llm_call.duration_s"),
     ):
         assert all(key not in event.attributes for event in ohmnicall_telemetry.summaries(name)), name

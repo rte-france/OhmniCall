@@ -34,6 +34,7 @@ from ..interfaces import AbstractToolTelemetry
 from ..logger import logger
 from ..recording import OpenSpan, RaisedError, Recorder, SpanEnd
 from ..state import get_global_state
+from ..util.guard import telemetry_guard
 
 BOUND_PARAMETERS = ("self", "cls")  # what Python binds a method to: not arguments of the call
 
@@ -93,11 +94,9 @@ class ToolTelemetry(AbstractToolTelemetry):
         self, started: OpenSpan, arguments: Mapping[str, object], result: object, error: BaseException | None
     ) -> None:
         end = SpanEnd()
-        if self._recorder.sinks.capture_message_content:
-            try:
-                end.content = content.tool_call(content.json_text(arguments), result)
-            except (TypeError, ValueError):  # a dict key JSON does not have, a structure that contains itself
-                logger.issue("tool %s: arguments or result that cannot be written as content", started.tool_name)
+        # Fails on a dict key JSON does not have, or a structure that contains itself.
+        with telemetry_guard(f"the arguments and result of the tool {started.tool_name}, written as JSON"):
+            end.content = content.tool_call(content.json_text(arguments), result)
         if isinstance(error, Exception):
             end.exception_class, end.error_type = type(error), classify(error, ErrorType.TOOL)
         self._recorder.end_span(started, end)
