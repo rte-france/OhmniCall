@@ -277,6 +277,7 @@ One log per run, model call and tool call, **never sampled**: the source of exac
 | `run.spans`, `run.llm_calls`, `run.tool_calls`, `run.tool_errors`, `run.turns`, `run.handoffs`, `run.mcp_list_tools` | `agent_run.summary` | counts, sub-agents included |
 | `run.llm_call_index` | `llm_call.summary` | the call's rank in the run |
 | `run.tool_index` | `tool_call.summary` | the call's rank in the run |
+| `tool.duration_s` | `tool_call.summary` | seconds, as on the `tool_call` span: to compare durations per user or session, which no metric has as a label |
 | `tool.chain` | `tool_call.summary` | the run's last 10 tools, this one included (`string[]`) |
 
 The application's own logs are never sent.

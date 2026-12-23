@@ -11,6 +11,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`tool.result.size`: the characters of a tool's result**, on the `tool_call` span and in its summary event, to
   compare what the tools give the model to read. Measured with the content off too.
+- **`tool.duration_s`: the seconds a tool call took**, in its summary event: the distribution of the durations per
+  user or session, which the metrics never have as labels.
 
 ### Fixed
 

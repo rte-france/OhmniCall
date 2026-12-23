@@ -143,6 +143,7 @@ TOOL_QUALIFIED_NAME = "tool.qualified_name"  # tool.<name> or tool.<mcp-server>.
 TOOL_ARGS_HASH = "tool.args_hash"  # SHA-256 of [tool, arguments as received], keys sorted (api/tools.py)
 TOOL_MCP_SERVER = "tool.mcp_server"
 TOOL_RESULT_SIZE = "tool.result.size"  # characters of what the tool returns to the model
+TOOL_DURATION_S = "tool.duration_s"  # in the summary event only: the span has its own duration
 AGENT_TURN_INDEX = "agent.turn_index"
 AGENT_HANDOFF_FROM = "agent.handoff.from"
 AGENT_HANDOFF_TO = "agent.handoff.to"
