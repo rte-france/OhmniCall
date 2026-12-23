@@ -139,7 +139,7 @@ A tool call cut short when the user stops the answer may end after its run too. 
 
 A provider gives the tokens of a model call as one total, never those of one tool's result in it. `tool.result.size` compares the tools instead: the longer a tool's results, the more the model reads.
 
-- It is not a number of tokens: for the same size, figures take more tokens than a text, about twice as many. An image or a file the tool returns in base64 is very long, and takes far fewer tokens than its size suggests.
+- It is not a number of tokens: for the same size, figures take more tokens than a text, about twice as many. An image or a file in base64 is very long: handed to the model as an image or a file, it takes far fewer tokens than its size suggests; left in the result's text, it takes a great many.
 - Each call has its own, parallel calls of the same tool included. It is counted once, though the model reads the result again at each later call of the run.
 - It is measured with the content off too: only the number leaves the application.
 
